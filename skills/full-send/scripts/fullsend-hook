@@ -1908,27 +1908,41 @@ class CommandPolicy:
         return self._git_query(repo_dir or "", git_dir, ["symbolic-ref", "--quiet", "--short", "HEAD"]), False
 
     def _dest_branch_name(self, raw_ref: str, checked_out: Optional[str]) -> Optional[str]:
-        if not raw_ref:
+        if raw_ref == "":
             return None
-        if raw_ref in ("HEAD", "@"):
+        if raw_ref == "HEAD" or raw_ref == "@":
             return checked_out
-        if raw_ref.startswith("refs/heads/"):
-            return raw_ref[len("refs/heads/") :]
+        heads_prefix = "refs/heads/"
+        if raw_ref.startswith(heads_prefix):
+            return raw_ref[len(heads_prefix) :]
         if raw_ref.startswith("refs/"):
             return None
         return raw_ref
 
     def _hits_default(self, target: Optional[str], defaults: Set[str]) -> bool:
-        if not target:
+        if target is None or target == "":
             return False
         if target in defaults:
             return True
-        for pattern_char in ("*", "?", "["):
-            if pattern_char in target:
-                return any(fnmatch.fnmatchcase(branch, target) for branch in defaults)
+        is_glob = ("*" in target) or ("?" in target) or ("[" in target)
+        if not is_glob:
+            return False
+        for default_name in defaults:
+            if fnmatch.fnmatchcase(default_name, target):
+                return True
         return False
 
-    def _evaluate_push_refspec(
+    def _classify_push_spec(self, raw_spec: str) -> Tuple[str, str]:
+        """Classify a single git push refspec as ('matching', raw_spec) or ('ref', dest_ref)."""
+        stripped = raw_spec[1:] if raw_spec.startswith("+") else raw_spec
+        if stripped == ":":
+            return ("matching", raw_spec)
+        colon_pos = stripped.find(":")
+        if colon_pos >= 0:
+            return ("ref", stripped[colon_pos + 1 :])
+        return ("ref", stripped)
+
+    def _check_single_push_target(
         self,
         spec: str,
         repo_ok: bool,
@@ -1938,23 +1952,53 @@ class CommandPolicy:
         unknown_target: str,
         unknown_head: str,
     ) -> Optional[str]:
-        body = spec[1:] if spec.startswith("+") else spec
-        if body == ":":
+        spec_kind, dest_ref = self._classify_push_spec(spec)
+        if spec_kind == "matching":
             return (
                 "Full-send enforcement blocked `git push` matching refspec `%s`, "
                 "which can update the default branch. %s" % (spec, GUIDANCE)
             )
-        _src, sep, rhs = body.partition(":")
-        dest_ref = rhs if sep else body
-        if dest_ref in ("HEAD", "@"):
+        if dest_ref == "HEAD" or dest_ref == "@":
             if not repo_ok:
                 return unknown_target
             if head_unknown:
                 return unknown_head
-        dest_branch = self._dest_branch_name(dest_ref, checked_out)
-        if self._hits_default(dest_branch, defaults):
-            return "Full-send enforcement blocked `git push` to default branch `%s`. %s" % (dest_branch, GUIDANCE)
+        branch_target = self._dest_branch_name(dest_ref, checked_out)
+        if self._hits_default(branch_target, defaults):
+            return "Full-send enforcement blocked `git push` to default branch `%s`. %s" % (branch_target, GUIDANCE)
         return None
+
+    def _parse_push_flags(self, args: List[str]) -> Tuple[bool, bool, bool, List[str]]:
+        flag_state = {"all": False, "mirror": False, "tags": False}
+        toggle_map = {
+            "--all": ("all", True),
+            "--branches": ("all", True),
+            "--no-all": ("all", False),
+            "--no-branches": ("all", False),
+            "--mirror": ("mirror", True),
+            "--no-mirror": ("mirror", False),
+            "--tags": ("tags", True),
+            "--no-tags": ("tags", False),
+        }
+        operands: List[str] = []
+        end_of_opts = False
+        idx = 0
+        count = len(args)
+        while idx < count:
+            word = args[idx]
+            idx += 1
+            if not end_of_opts and word == "--":
+                end_of_opts = True
+                continue
+            if end_of_opts or not word.startswith("-") or word == "-":
+                operands.append(word)
+                continue
+            toggle = toggle_map.get(word)
+            if toggle is not None:
+                flag_state[toggle[0]] = toggle[1]
+            elif word in self.GIT_PUSH_VALUE_FLAGS:
+                idx += 1
+        return flag_state["all"], flag_state["mirror"], flag_state["tags"], operands
 
     def _inspect_git_push(
         self,
@@ -1965,37 +2009,7 @@ class CommandPolicy:
         shell_dir: Optional[str] = None,
         heads: Tuple[Tuple[str, str], ...] = (),
     ) -> Optional[str]:
-        all_branches = False
-        mirror_mode = False
-        tags_only = False
-        positionals: List[str] = []
-        raw_mode = False
-        it = iter(args)
-
-        for tok in it:
-            if not raw_mode and tok == "--":
-                raw_mode = True
-                continue
-            if not raw_mode and tok.startswith("-") and tok != "-":
-                if tok in ("--all", "--branches"):
-                    all_branches = True
-                elif tok in ("--no-all", "--no-branches"):
-                    all_branches = False
-                elif tok == "--mirror":
-                    mirror_mode = True
-                elif tok == "--no-mirror":
-                    mirror_mode = False
-                elif tok == "--tags":
-                    tags_only = True
-                elif tok == "--no-tags":
-                    tags_only = False
-                elif "=" in tok or (tok.startswith("-o") and len(tok) > 2):
-                    pass
-                elif tok in self.GIT_PUSH_VALUE_FLAGS:
-                    next(it, None)
-                continue
-            positionals.append(tok)
-
+        all_branches, mirror_mode, tags_only, positionals = self._parse_push_flags(args)
         if all_branches or mirror_mode:
             return "Full-send enforcement blocked `git push --all/--mirror`. " + GUIDANCE
 
@@ -2003,18 +2017,19 @@ class CommandPolicy:
             "Full-send enforcement blocked `git push`: a destination uses a shell expression "
             "it cannot resolve, so it cannot be shown not to push the default branch. " + GUIDANCE
         )
-        def branch_of_shell() -> Optional[str]:
-            branch, unknown = self._effective_head(shell_dir, None, heads)
-            return None if unknown else branch
 
-        remote_word = positionals[0] if positionals else None
-        remote = _expand_push_word(remote_word, branch_of_shell) if remote_word is not None else None
+        def current_shell_branch() -> Optional[str]:
+            branch_val, is_unknown = self._effective_head(shell_dir, None, heads)
+            return None if is_unknown else branch_val
+
+        remote = _expand_push_word(positionals[0], current_shell_branch) if positionals else None
         specs: List[str] = []
         for raw_spec in positionals[1:]:
-            expanded = _expand_push_word(raw_spec, branch_of_shell)
-            if expanded is None:
+            resolved_spec = _expand_push_word(raw_spec, current_shell_branch)
+            if resolved_spec is None:
                 return unknown_dest
-            specs.append(expanded)
+            specs.append(resolved_spec)
+
         unknown_target = (
             "Full-send enforcement blocked `git push`: the repository it targets could not be resolved, "
             "so it cannot be shown not to push the default branch. " + GUIDANCE
@@ -2024,33 +2039,32 @@ class CommandPolicy:
             "changes the checked-out branch in a way it cannot resolve, so it cannot be shown not to "
             "push the default branch. " + GUIDANCE
         )
-        head_unknown = False
+
         repo_ok = self._repo_resolvable(repo_dir, git_dir, git_dir_unresolved)
-        if not repo_ok:
-            # Without a readable repository neither the checked-out branch nor the
-            # default branch is known: fail closed for anything that depends on HEAD,
-            # and fall back to main/master for explicit destinations.
+        if repo_ok:
+            defaults = self._local_default_branches(repo_dir or "", git_dir, remote)
+            checked_out, head_unknown = self._effective_head(repo_dir, git_dir, heads)
+        else:
             if not specs:
                 return None if tags_only else unknown_target
             defaults = {"main", "master"}
-            checked_out = None
-        else:
-            defaults = self._local_default_branches(repo_dir or "", git_dir, remote)
-            checked_out, head_unknown = self._effective_head(repo_dir, git_dir, heads)
+            checked_out, head_unknown = None, False
 
         if not specs:
-            if not tags_only and head_unknown:
+            if tags_only:
+                return None
+            if head_unknown:
                 return unknown_head
-            if not tags_only and self._hits_default(checked_out, defaults):
+            if self._hits_default(checked_out, defaults):
                 return "Full-send enforcement blocked `git push` to default branch `%s`. %s" % (checked_out, GUIDANCE)
             return None
 
         for spec in specs:
-            verdict = self._evaluate_push_refspec(
+            denial = self._check_single_push_target(
                 spec, repo_ok, head_unknown, checked_out, defaults, unknown_target, unknown_head
             )
-            if verdict is not None:
-                return verdict
+            if denial is not None:
+                return denial
         return None
 
     def _parse_git_globals(
