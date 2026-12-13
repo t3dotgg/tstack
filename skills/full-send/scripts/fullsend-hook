@@ -2024,6 +2024,11 @@ class CommandPolicy:
 
         for spec in specs:
             clean = spec[1:] if spec.startswith("+") else spec
+            if clean == ":":
+                return (
+                    "Full-send enforcement blocked `git push` matching refspec `%s`, "
+                    "which can update the default branch. %s" % (spec, GUIDANCE)
+                )
             dest_ref = clean.split(":", 1)[1] if ":" in clean else clean
             if dest_ref in ("HEAD", "@") and not repo_ok:
                 return unknown_target
