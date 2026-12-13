@@ -28,9 +28,13 @@ const STRIPPED_ENV_KEYS = [
   "FULLSEND_STATE_DIR",
 ];
 
-function initLocalRepo(repoDir, spec) {
+function initLocalRepo(repoDir, homeDir, spec) {
   mkdirSync(repoDir, { recursive: true });
-  const initRes = spawnSync("git", ["init", "-q", repoDir], { encoding: "utf8" });
+  const gitEnv = buildHookEnv(homeDir, null, false, {});
+  gitEnv.XDG_CONFIG_HOME = join(homeDir, ".config");
+  gitEnv.GIT_CONFIG_NOSYSTEM = "1";
+  gitEnv.GIT_CONFIG_GLOBAL = "/dev/null";
+  const initRes = spawnSync("git", ["init", "-q", repoDir], { encoding: "utf8", env: gitEnv });
   if (initRes.status !== 0) {
     throw new Error(`git init failed: ${initRes.stderr || initRes.stdout}`);
   }
@@ -38,7 +42,7 @@ function initLocalRepo(repoDir, spec) {
   const headRes = spawnSync(
     "git",
     ["-C", repoDir, "symbolic-ref", "HEAD", `refs/heads/${branch}`],
-    { encoding: "utf8" },
+    { encoding: "utf8", env: gitEnv },
   );
   if (headRes.status !== 0) {
     throw new Error(`git symbolic-ref HEAD failed: ${headRes.stderr || headRes.stdout}`);
@@ -53,7 +57,7 @@ function initLocalRepo(repoDir, spec) {
         "refs/remotes/origin/HEAD",
         `refs/remotes/origin/${spec.origin_head}`,
       ],
-      { encoding: "utf8" },
+      { encoding: "utf8", env: gitEnv },
     );
     if (origRes.status !== 0) {
       throw new Error(`git symbolic-ref origin/HEAD failed: ${origRes.stderr || origRes.stdout}`);
@@ -332,9 +336,9 @@ function evaluateCase(layer, caseInput) {
   try {
     mkdirSync(homeDir, { recursive: true });
     const repoSpec = caseInput.repo ?? { current_branch: "main", origin_head: "main" };
-    initLocalRepo(repoDir, repoSpec);
+    initLocalRepo(repoDir, homeDir, repoSpec);
     if (caseInput.other_repo) {
-      initLocalRepo(otherRepoDir, caseInput.other_repo);
+      initLocalRepo(otherRepoDir, homeDir, caseInput.other_repo);
     }
 
     const t3Files = caseInput.t3_files ?? {};

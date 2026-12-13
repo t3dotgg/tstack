@@ -51,10 +51,15 @@ _fs_deny() {
     esac
 }
 
+_fs_nl='
+'
+_fs_tab='	'
+_fs_cr=$(printf '\r')
+
 _fs_squeeze() {
     _sq_out=""
     _sq_old="$IFS"
-    IFS=' 	'
+    IFS=" ${_fs_tab}${_fs_cr}${_fs_nl}"
     set -f
     # shellcheck disable=SC2086
     for _w in $1; do _sq_out="${_sq_out}${_w}"; done
@@ -62,17 +67,288 @@ _fs_squeeze() {
     IFS="$_sq_old"
 }
 
-_fs_t3_unmarked() {
-    [ -r "$1" ] || return 1
-    _raw=""
-    while IFS= read -r _ln || [ -n "$_ln" ]; do _raw="${_raw}${_ln}"; done < "$1" || return 1
-    _fs_squeeze "$_raw"
-    case "$_sq_out" in *'"fullSend":false'*) ;; *) return 1 ;; esac
-    case "$_sq_out" in *'"fullSend":true'*) return 1 ;; esac
-    case "$_sq_out" in *'"role":null'*) ;; *) return 1 ;; esac
-    case "$_sq_out" in *'"runId":'*) ;; *) return 1 ;; esac
-    case "$_sq_out" in *'"status":'*) ;; *) return 1 ;; esac
+_p_ws() {
+    while [ -n "$_p_rest" ]; do
+        _c="${_p_rest%"${_p_rest#?}"}"
+        case "$_c" in
+            ' '|"$_fs_tab"|"$_fs_cr"|"$_fs_nl") _p_rest="${_p_rest#?}" ;;
+            *) break ;;
+        esac
+    done
+}
+
+_p_delim_ok() {
+    [ -z "$_p_rest" ] && return 0
+    _c="${_p_rest%"${_p_rest#?}"}"
+    case "$_c" in
+        ','|'}'|']'|' '|"$_fs_tab"|"$_fs_cr"|"$_fs_nl") return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+_p_str() {
+    [ -n "$_p_rest" ] || return 1
+    _c="${_p_rest%"${_p_rest#?}"}"
+    [ "$_c" = '"' ] || return 1
+    _p_rest="${_p_rest#?}"
+    _p_val=""
+    _p_str_blank=1
+    while [ -n "$_p_rest" ]; do
+        _c="${_p_rest%"${_p_rest#?}"}"
+        _p_rest="${_p_rest#?}"
+        if [ "$_c" = '"' ]; then
+            return 0
+        fi
+        if [ "$_c" = '\' ]; then
+            [ -n "$_p_rest" ] || return 1
+            _e="${_p_rest%"${_p_rest#?}"}"
+            _p_rest="${_p_rest#?}"
+            case "$_e" in
+                '"'|'\'|'/'|b) _p_str_blank=0 ;;
+                f|n|r|t) ;;
+                u)
+                    _hex=""
+                    _hi=0
+                    while [ "$_hi" -lt 4 ]; do
+                        [ -n "$_p_rest" ] || return 1
+                        _hc="${_p_rest%"${_p_rest#?}"}"
+                        case "$_hc" in [0-9a-fA-F]) ;; *) return 1 ;; esac
+                        _hex="${_hex}${_hc}"
+                        _p_rest="${_p_rest#?}"
+                        _hi=$((_hi + 1))
+                    done
+                    case "$_hex" in 0020|0009|000[aA]|000[dD]|000[cC]) ;; *) _p_str_blank=0 ;; esac
+                    _p_val="${_p_val}\\u${_hex}"
+                    continue
+                    ;;
+                *) return 1 ;;
+            esac
+            _p_val="${_p_val}\\${_e}"
+            continue
+        fi
+        case "$_c" in
+            "$_fs_nl"|"$_fs_cr"|"$_fs_tab") return 1 ;;
+            ' ') ;;
+            *) _p_str_blank=0 ;;
+        esac
+        _p_val="${_p_val}${_c}"
+    done
+    return 1
+}
+
+_p_lit() {
+    case "$_p_rest" in
+        "$1"*)
+            _p_rest="${_p_rest#"$1"}"
+            _p_delim_ok || return 1
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+_p_num() {
+    [ -n "$_p_rest" ] || return 1
+    case "$_p_rest" in -*) _p_rest="${_p_rest#?}" ;; esac
+    [ -n "$_p_rest" ] || return 1
+    _c="${_p_rest%"${_p_rest#?}"}"
+    case "$_c" in
+        0) _p_rest="${_p_rest#?}" ;;
+        [1-9])
+            _p_rest="${_p_rest#?}"
+            while [ -n "$_p_rest" ]; do
+                _c="${_p_rest%"${_p_rest#?}"}"
+                case "$_c" in [0-9]) _p_rest="${_p_rest#?}" ;; *) break ;; esac
+            done
+            ;;
+        *) return 1 ;;
+    esac
+    case "$_p_rest" in
+        .*)
+            _p_rest="${_p_rest#?}"
+            [ -n "$_p_rest" ] || return 1
+            _c="${_p_rest%"${_p_rest#?}"}"
+            case "$_c" in [0-9]) ;; *) return 1 ;; esac
+            while [ -n "$_p_rest" ]; do
+                _c="${_p_rest%"${_p_rest#?}"}"
+                case "$_c" in [0-9]) _p_rest="${_p_rest#?}" ;; *) break ;; esac
+            done
+            ;;
+    esac
+    case "$_p_rest" in
+        [eE]*)
+            _p_rest="${_p_rest#?}"
+            case "$_p_rest" in [+-]*) _p_rest="${_p_rest#?}" ;; esac
+            [ -n "$_p_rest" ] || return 1
+            _c="${_p_rest%"${_p_rest#?}"}"
+            case "$_c" in [0-9]) ;; *) return 1 ;; esac
+            while [ -n "$_p_rest" ]; do
+                _c="${_p_rest%"${_p_rest#?}"}"
+                case "$_c" in [0-9]) _p_rest="${_p_rest#?}" ;; *) break ;; esac
+            done
+            ;;
+    esac
+    _p_delim_ok || return 1
     return 0
+}
+
+_p_skip_val() {
+    # Iterative strict JSON value skipper (no recursion / no `local` needed).
+    _p_stack=""
+    _p_expect="V"
+    while :; do
+        _p_ws
+        case "$_p_expect" in
+            V)
+                [ -n "$_p_rest" ] || return 1
+                _c="${_p_rest%"${_p_rest#?}"}"
+                case "$_c" in
+                    '"') _p_str || return 1 ;;
+                    t) _p_lit "true" || return 1 ;;
+                    f) _p_lit "false" || return 1 ;;
+                    n) _p_lit "null" || return 1 ;;
+                    -|0|[1-9]) _p_num || return 1 ;;
+                    '{')
+                        _p_rest="${_p_rest#?}"
+                        _p_ws
+                        case "$_p_rest" in
+                            '}'*) _p_rest="${_p_rest#?}" ;;
+                            *)
+                                _p_stack="O${_p_stack}"
+                                _p_expect="K"
+                                continue
+                                ;;
+                        esac
+                        ;;
+                    '[')
+                        _p_rest="${_p_rest#?}"
+                        _p_ws
+                        case "$_p_rest" in
+                            ']'*) _p_rest="${_p_rest#?}" ;;
+                            *)
+                                _p_stack="A${_p_stack}"
+                                _p_expect="V"
+                                continue
+                                ;;
+                        esac
+                        ;;
+                    *) return 1 ;;
+                esac
+                [ -z "$_p_stack" ] && return 0
+                _p_expect="C"
+                ;;
+            K)
+                _p_str || return 1
+                _p_ws
+                case "$_p_rest" in
+                    :*) _p_rest="${_p_rest#?}" ;;
+                    *) return 1 ;;
+                esac
+                _p_expect="V"
+                ;;
+            C)
+                [ -n "$_p_rest" ] || return 1
+                _top="${_p_stack%"${_p_stack#?}"}"
+                _c="${_p_rest%"${_p_rest#?}"}"
+                if [ "$_top" = "O" ]; then
+                    if [ "$_c" = ',' ]; then
+                        _p_rest="${_p_rest#?}"
+                        _p_expect="K"
+                    elif [ "$_c" = '}' ]; then
+                        _p_rest="${_p_rest#?}"
+                        _p_stack="${_p_stack#?}"
+                        [ -z "$_p_stack" ] && return 0
+                    else
+                        return 1
+                    fi
+                else
+                    if [ "$_c" = ',' ]; then
+                        _p_rest="${_p_rest#?}"
+                        _p_expect="V"
+                    elif [ "$_c" = ']' ]; then
+                        _p_rest="${_p_rest#?}"
+                        _p_stack="${_p_stack#?}"
+                        [ -z "$_p_stack" ] && return 0
+                    else
+                        return 1
+                    fi
+                fi
+                ;;
+        esac
+    done
+}
+
+_fs_t3_unmarked() {
+    [ -f "$1" ] && [ -r "$1" ] || return 1
+    _p_rest=""
+    while IFS= read -r _ln; do
+        _p_rest="${_p_rest}${_ln}${_fs_nl}"
+    done < "$1" || return 1
+    [ -n "$_ln" ] && _p_rest="${_p_rest}${_ln}"
+    _p_ws
+    case "$_p_rest" in '{'*) _p_rest="${_p_rest#?}" ;; *) return 1 ;; esac
+    _p_ws
+    case "$_p_rest" in '}'*) return 1 ;; esac
+    _seen_fs=0
+    _seen_role=0
+    _seen_run=0
+    _seen_status=0
+    while :; do
+        _p_str || return 1
+        _key="$_p_val"
+        _p_ws
+        case "$_p_rest" in :*) _p_rest="${_p_rest#?}" ;; *) return 1 ;; esac
+        _p_ws
+        case "$_key" in
+            fullSend)
+                _p_lit "false" || return 1
+                _seen_fs=1
+                ;;
+            role)
+                if _p_lit "null"; then
+                    _seen_role=1
+                elif _p_str; then
+                    [ "$_p_str_blank" = 1 ] || return 1
+                    _seen_role=1
+                else
+                    return 1
+                fi
+                ;;
+            runId)
+                if _p_lit "null" || _p_str; then
+                    _seen_run=1
+                else
+                    return 1
+                fi
+                ;;
+            status)
+                if _p_lit "null" || _p_str; then
+                    _seen_status=1
+                else
+                    return 1
+                fi
+                ;;
+            *)
+                _p_skip_val || return 1
+                ;;
+        esac
+        _p_ws
+        [ -n "$_p_rest" ] || return 1
+        _c="${_p_rest%"${_p_rest#?}"}"
+        if [ "$_c" = ',' ]; then
+            _p_rest="${_p_rest#?}"
+            _p_ws
+            case "$_p_rest" in '}'*) return 1 ;; esac
+        elif [ "$_c" = '}' ]; then
+            _p_rest="${_p_rest#?}"
+            break
+        else
+            return 1
+        fi
+    done
+    _p_ws
+    [ -z "$_p_rest" ] || return 1
+    [ "$_seen_fs" = 1 ] && [ "$_seen_role" = 1 ] && [ "$_seen_run" = 1 ] && [ "$_seen_status" = 1 ]
 }
 
 _fs_json_field() {
@@ -109,6 +385,9 @@ if [ "${T3CODE_MANAGED:-}" = "1" ]; then
     esac
     _base="${HOME}/.t3/fullsend"
     if [ -n "${T3CODE_THREAD_ID:-}" ]; then
+        case "$T3CODE_THREAD_ID" in
+            */*|*\\*|.|..) _fs_deny ;;
+        esac
         _f="${_base}/${T3CODE_THREAD_ID}.json"
         if [ -e "$_f" ]; then
             _fs_t3_unmarked "$_f" && _fs_allow || _fs_deny
@@ -545,12 +824,10 @@ class StateStore:
                 stripped = line.strip()
                 if not stripped:
                     continue
-                try:
-                    item = json.loads(stripped)
-                except Exception:
-                    continue
-                if isinstance(item, dict):
-                    yield item
+                item = json.loads(stripped)
+                if not isinstance(item, dict):
+                    raise ValueError("journal line is not a JSON object")
+                yield item
 
     def has_finished_standalone_run(self, state_dir: str, marked_us: int) -> bool:
         runs_root = pathlib.Path(state_dir) / "runs"
@@ -575,13 +852,12 @@ class StateStore:
                             created_ok = False
                             break
                         created_ok = True
-                        if completed_seen:
-                            return True
                     elif kind == "run_completed":
                         completed_seen = True
-                        if created_ok:
-                            return True
+                if created_ok and completed_seen:
+                    return True
             except Exception:
+                # Reject damaged/unreadable journal as completion evidence without aborting other runs.
                 continue
         return False
 
@@ -610,6 +886,8 @@ class ShellLexer:
         self.pos = 0
         self.tokens: List[Tuple[str, str]] = []
         self.nested: List[str] = []
+        self._pending_heredocs: deque = deque()
+        self._expect_heredoc_strip: Optional[bool] = None
 
     def _consume_dollar_paren(self, arithmetic: bool) -> str:
         start = self.pos
@@ -722,8 +1000,54 @@ class ShellLexer:
                 step = 2
             else:
                 step = 1
-        self.tokens.append(("REDIR", self.src[self.pos : self.pos + step]))
+        op = self.src[self.pos : self.pos + step]
+        self.tokens.append(("REDIR", op))
         self.pos += step
+        if op == "<<":
+            self._expect_heredoc_strip = False
+        elif op == "<<-":
+            self._expect_heredoc_strip = True
+
+    def _scan_unquoted_heredoc_body(self, body: str) -> None:
+        sub_lexer = ShellLexer(body)
+        while sub_lexer.pos < sub_lexer.length:
+            ch = sub_lexer.src[sub_lexer.pos]
+            if ch == "\\" and sub_lexer.pos + 1 < sub_lexer.length:
+                sub_lexer.pos += 2
+            elif ch == "$" and sub_lexer.pos + 1 < sub_lexer.length and sub_lexer.src[sub_lexer.pos + 1] == "(":
+                is_arith = sub_lexer.pos + 2 < sub_lexer.length and sub_lexer.src[sub_lexer.pos + 2] == "("
+                sub_lexer.pos += 2
+                sub_lexer._consume_dollar_paren(is_arith)
+            elif ch == "`":
+                sub_lexer.pos += 1
+                sub_lexer._consume_backtick()
+            else:
+                sub_lexer.pos += 1
+        self.nested.extend(sub_lexer.nested)
+
+    def _consume_pending_heredocs(self) -> None:
+        while self._pending_heredocs:
+            delim, strip_tabs, quoted = self._pending_heredocs.popleft()
+            body_lines: List[str] = []
+            found = False
+            while self.pos < self.length:
+                nl = self.src.find("\n", self.pos)
+                if nl == -1:
+                    raw_line = self.src[self.pos :]
+                    self.pos = self.length
+                else:
+                    raw_line = self.src[self.pos : nl]
+                    self.pos = nl + 1
+                clean_line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+                check_line = clean_line.lstrip("\t") if strip_tabs else clean_line
+                if check_line == delim:
+                    found = True
+                    break
+                body_lines.append(check_line if strip_tabs else clean_line)
+            if not found:
+                raise CommandSyntaxError("unterminated heredoc delimiter %r" % delim)
+            if not quoted and body_lines:
+                self._scan_unquoted_heredoc_body("\n".join(body_lines))
 
     def _read_operator(self) -> None:
         pair = self.src[self.pos : self.pos + 2]
@@ -737,13 +1061,19 @@ class ShellLexer:
     def lex(self) -> Tuple[List[Tuple[str, str]], List[str]]:
         word_parts: List[str] = []
         building = False
+        word_quoted = False
 
         def emit_word() -> None:
-            nonlocal building
+            nonlocal building, word_quoted
             if building:
-                self.tokens.append(("WORD", "".join(word_parts)))
+                word = "".join(word_parts)
+                self.tokens.append(("WORD", word))
+                if self._expect_heredoc_strip is not None:
+                    self._pending_heredocs.append((word, self._expect_heredoc_strip, word_quoted))
+                    self._expect_heredoc_strip = None
                 word_parts.clear()
                 building = False
+                word_quoted = False
 
         while self.pos < self.length:
             c = self.src[self.pos]
@@ -759,9 +1089,12 @@ class ShellLexer:
                 emit_word()
                 self.tokens.append(("OP", "\n"))
                 self.pos += 1
+                if self._pending_heredocs:
+                    self._consume_pending_heredocs()
                 continue
             if c == "'":
                 building = True
+                word_quoted = True
                 end_q = self.src.find("'", self.pos + 1)
                 if end_q == -1:
                     raise CommandSyntaxError("unterminated single quote")
@@ -770,6 +1103,7 @@ class ShellLexer:
                 continue
             if c == '"':
                 building = True
+                word_quoted = True
                 self._read_double_quoted(word_parts)
                 continue
             if c == "\\":
@@ -779,6 +1113,7 @@ class ShellLexer:
                 self.pos += 2
                 if nxt != "\n":
                     building = True
+                    word_quoted = True
                     word_parts.append(nxt)
                 continue
             if c == "$" and self.pos + 1 < self.length and self.src[self.pos + 1] == "(":
@@ -798,6 +1133,7 @@ class ShellLexer:
                 if building and c in (">", "<") and "".join(word_parts).isdigit():
                     word_parts.clear()
                     building = False
+                    word_quoted = False
                 else:
                     emit_word()
                 self._read_redirection()
@@ -811,6 +1147,8 @@ class ShellLexer:
             self.pos += 1
 
         emit_word()
+        if self._expect_heredoc_strip is not None or self._pending_heredocs:
+            raise CommandSyntaxError("unterminated heredoc")
         return self.tokens, self.nested
 
 

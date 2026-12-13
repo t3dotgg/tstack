@@ -41,11 +41,22 @@ def substitute_obj(obj, mapping: dict[str, str]):
     return obj
 
 
-def init_local_repo(repo_dir: Path, current_branch: str = "main", origin_head: str | None = "main") -> None:
+def init_local_repo(
+    repo_dir: Path,
+    home_dir: Path,
+    current_branch: str = "main",
+    origin_head: str | None = "main",
+) -> None:
     repo_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q", str(repo_dir)], check=True)
+    git_env = {k: v for k, v in os.environ.items() if k not in STRIPPED_ENV_KEYS}
+    git_env["HOME"] = str(home_dir)
+    git_env["XDG_CONFIG_HOME"] = str(home_dir / ".config")
+    git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+    git_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    subprocess.run(["git", "init", "-q", str(repo_dir)], env=git_env, check=True)
     subprocess.run(
         ["git", "-C", str(repo_dir), "symbolic-ref", "HEAD", f"refs/heads/{current_branch}"],
+        env=git_env,
         check=True,
     )
     if origin_head is not None:
@@ -58,6 +69,7 @@ def init_local_repo(repo_dir: Path, current_branch: str = "main", origin_head: s
                 "refs/remotes/origin/HEAD",
                 f"refs/remotes/origin/{origin_head}",
             ],
+            env=git_env,
             check=True,
         )
 
@@ -88,7 +100,7 @@ def make_sandbox(testcase: unittest.TestCase) -> tuple[Path, Path, Path, Path]:
     state_dir = sandbox / "state"
     repo_dir = sandbox / "repo"
     home_dir.mkdir(parents=True, exist_ok=True)
-    init_local_repo(repo_dir, current_branch="main", origin_head="main")
+    init_local_repo(repo_dir, home_dir, current_branch="main", origin_head="main")
 
     def cleanup() -> None:
         restore_perms(sandbox)
@@ -278,11 +290,11 @@ class FullsendHookTests(unittest.TestCase):
     def test_blocked_commands_and_allowed_lookalikes_across_harnesses(self) -> None:
         sandbox, home_dir, _state_dir, repo_dir = make_sandbox(self)
         other_repo = sandbox / "other-repo"
-        init_local_repo(other_repo, current_branch="trunk", origin_head="trunk")
+        init_local_repo(other_repo, home_dir, current_branch="trunk", origin_head="trunk")
         fallback_repo = sandbox / "fallback-repo"
-        init_local_repo(fallback_repo, current_branch="master", origin_head=None)
+        init_local_repo(fallback_repo, home_dir, current_branch="master", origin_head=None)
         feat_repo = sandbox / "feat-repo"
-        init_local_repo(feat_repo, current_branch="feat/work", origin_head="main")
+        init_local_repo(feat_repo, home_dir, current_branch="feat/work", origin_head="main")
 
         write_t3_state(home_dir, "thr-marked.json", json.dumps({"fullSend": True, "role": None, "runId": None, "status": None}))
         t3_env = {"T3CODE_MANAGED": "1", "T3CODE_THREAD_ID": "thr-marked"}
@@ -310,6 +322,8 @@ class FullsendHookTests(unittest.TestCase):
             ("git_C_other_repo_default", f"git -C {other_repo} push"),
             ("git_C_fallback_master", f"git -C {fallback_repo} push"),
             ("compound_with_blocked", "git status && gh pr create --fill"),
+            ("command_after_heredoc", "cat <<'EOF'\nhello\nEOF\ngh pr create --fill"),
+            ("unquoted_heredoc_subst", "cat <<EOF\n$(gh pr create --fill)\nEOF"),
         ]
 
         allowed_commands = [
@@ -322,6 +336,8 @@ class FullsendHookTests(unittest.TestCase):
             ("git_C_feat_repo_bare", f"git -C {feat_repo} push"),
             ("git_C_other_repo_non_default_main", f"git -C {other_repo} push origin main"),
             ("quoted_string_not_command", "echo 'gh pr create && git push origin main'"),
+            ("quoted_heredoc_literal", "cat <<'EOF'\ngh pr create --fill\ngit push origin main\nEOF"),
+            ("tab_stripped_heredoc_literal", "cat <<-'EOF'\n\tgh pr merge 1\n\tEOF"),
             ("other_command", "git status -sb"),
         ]
 
@@ -450,10 +466,14 @@ class FullsendHookTests(unittest.TestCase):
             json.dumps({"seq": 1, "ts": "2000-01-01T00:00:00.000Z", "type": "run_created", "payload": {}}),
             json.dumps({"seq": 2, "ts": "2099-01-01T00:01:00.000Z", "type": "run_completed", "payload": {}}),
         ])
-        # 5. Scan errors (corrupt JSON line and unreadable journal) leave the mark intact.
-        # Under R8_OUTSIDE_T3_JOURNAL_CLEAR, scan errors are isolated per journal so a bad
-        # journal neither clears the mark nor prevents a separate qualifying completed run from clearing.
+        # 5. Scan errors (corrupt JSON line, damaged completed journal, and unreadable journal)
+        # leave the mark intact; a damaged journal is rejected as completion evidence.
         write_journal("run-corrupt", ["{not json"])
+        write_journal("run-damaged-complete", [
+            json.dumps({"seq": 1, "ts": "2099-01-01T00:00:00.000Z", "type": "run_created", "payload": {}}),
+            "{not json",
+            json.dumps({"seq": 3, "ts": "2099-01-01T00:01:00.000Z", "type": "run_completed", "payload": {}}),
+        ])
         write_journal("run-unreadable", [
             json.dumps({"seq": 1, "ts": "2099-01-01T00:00:00.000Z", "type": "run_created", "payload": {}}),
             json.dumps({"seq": 2, "ts": "2099-01-01T00:01:00.000Z", "type": "run_completed", "payload": {}}),
@@ -474,6 +494,7 @@ class FullsendHookTests(unittest.TestCase):
         # Clean up scan-error runs, then add a qualifying completed run: clears the mark and allows
         os.chmod(unreadable_journal, 0o600)
         shutil.rmtree(runs_dir / "run-unreadable")
+        shutil.rmtree(runs_dir / "run-damaged-complete")
         shutil.rmtree(runs_dir / "run-corrupt")
         write_journal("run-done", [
             json.dumps({"seq": 1, "ts": "2099-01-01T00:00:00.000Z", "type": "run_created", "payload": {}}),
@@ -498,6 +519,8 @@ class FullsendHookTests(unittest.TestCase):
 
         write_t3_state(home_dir, "thr-marked.json", json.dumps({"fullSend": True, "role": None, "runId": None, "status": None}))
         write_t3_state(home_dir, "thr-unmarked.json", json.dumps({"fullSend": False, "role": None, "runId": None, "status": None}))
+        write_t3_state(home_dir, "thr-empty-role.json", json.dumps({"fullSend": False, "role": "", "runId": None, "status": None}))
+        write_t3_state(home_dir, "thr-bad-runid.json", json.dumps({"fullSend": False, "role": None, "runId": 42, "status": None}))
 
         # Unmarked thread ALWAYS allows on malformed JSON, unparseable shell command, or missing python3
         unmarked_env = {"T3CODE_MANAGED": "1", "T3CODE_THREAD_ID": "thr-unmarked"}
@@ -506,6 +529,17 @@ class FullsendHookTests(unittest.TestCase):
                 assert_protocol_allow(self, h_arg, run_hook(h_arg, "{bad json", home_dir, repo_dir, unmarked_env))
             with self.subTest(unmarked_missing_python=h_arg):
                 assert_protocol_allow(self, h_arg, run_hook(h_arg, "{}", home_dir, repo_dir, unmarked_env, path_override=""))
+        # Missing python3 preserves T3 contract validation: empty-string role is unmarked (allow), numeric runId is off-contract (deny)
+        assert_protocol_allow(
+            self,
+            "antigravity",
+            run_hook("antigravity", "{}", home_dir, repo_dir, {"T3CODE_MANAGED": "1", "T3CODE_THREAD_ID": "thr-empty-role"}, path_override=""),
+        )
+        assert_protocol_block(
+            self,
+            "antigravity",
+            run_hook("antigravity", "{}", home_dir, repo_dir, {"T3CODE_MANAGED": "1", "T3CODE_THREAD_ID": "thr-bad-runid"}, path_override=""),
+        )
 
         # Unset thread id + malformed JSON makes session-id lookup count as missing -> unmarked -> allow
         assert_protocol_allow(self, "antigravity", run_hook("antigravity", "{bad json", home_dir, repo_dir, {"T3CODE_MANAGED": "1"}))
