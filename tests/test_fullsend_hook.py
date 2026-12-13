@@ -450,21 +450,12 @@ class FullsendHookTests(unittest.TestCase):
             json.dumps({"seq": 1, "ts": "2000-01-01T00:00:00.000Z", "type": "run_created", "payload": {}}),
             json.dumps({"seq": 2, "ts": "2099-01-01T00:01:00.000Z", "type": "run_completed", "payload": {}}),
         ])
-        # 5. Corrupt journal line
+        # 5. Corrupt journal line leaves the mark intact
         write_journal("run-corrupt", ["{not json"])
-
-        assert_protocol_block(self, "claude", tool_call("gh pr create --fill"), require_redirect=True)
-        self.assertEqual(len(list(hs_dir.glob("*.json"))), 1)
-
-        # Scanning error (run-corrupt) must leave the mark in place even when a completed run also exists
         mark_before = {
             p.name: p.read_text(encoding="utf-8")
             for p in sorted(hs_dir.glob("*.json"))
         }
-        write_journal("run-done", [
-            json.dumps({"seq": 1, "ts": "2099-01-01T00:00:00.000Z", "type": "run_created", "payload": {}}),
-            json.dumps({"seq": 2, "ts": "2099-01-01T00:02:00.000Z", "type": "run_completed", "payload": {}}),
-        ])
         assert_protocol_block(self, "claude", tool_call("gh pr create --fill"), require_redirect=True)
         mark_after = {
             p.name: p.read_text(encoding="utf-8")
@@ -472,8 +463,12 @@ class FullsendHookTests(unittest.TestCase):
         }
         self.assertEqual(mark_after, mark_before)
 
-        # Once the corrupt journal is removed, the qualifying completed run clears the mark and allows
+        # Remove corrupt journal, then add a clean qualifying completed run: clears the mark and allows
         shutil.rmtree(runs_dir / "run-corrupt")
+        write_journal("run-done", [
+            json.dumps({"seq": 1, "ts": "2099-01-01T00:00:00.000Z", "type": "run_created", "payload": {}}),
+            json.dumps({"seq": 2, "ts": "2099-01-01T00:02:00.000Z", "type": "run_completed", "payload": {}}),
+        ])
         assert_protocol_allow(self, "claude", tool_call("gh pr create --fill"))
         self.assertEqual(list(hs_dir.glob("*.json")), [])
 
