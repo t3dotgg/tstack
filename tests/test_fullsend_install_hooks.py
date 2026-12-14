@@ -398,6 +398,63 @@ class FullsendInstallHooksTest(unittest.TestCase):
         )
         self.assertEqual((agy_profile / "config" / "GEMINI.md").read_text(encoding="utf-8"), "# Keep rules\n")
 
+        # Run 4 from a checkout path containing spaces -> shell-quotes the executable path, updates Codex
+        # trusted_hash for that exact command, and executes cleanly through /bin/sh -c without splitting
+        spaced_checkout = sandbox / "my checkout"
+        spaced_checkout.mkdir(parents=True)
+        shutil.copy2(INSTALLER_PATH, spaced_checkout / "fullsend-install-hooks")
+        shutil.copy2(HOOK_PATH, spaced_checkout / "fullsend-hook")
+        os.chmod(spaced_checkout / "fullsend-install-hooks", 0o755)
+        os.chmod(spaced_checkout / "fullsend-hook", 0o755)
+
+        r4 = run_installer(
+            ["--home", str(target_home)],
+            env_home=env_home,
+            tmp_dir=tmp_dir,
+            installer_bin=spaced_checkout / "fullsend-install-hooks",
+            extra_env=codex_env,
+        )
+        self.assertEqual(r4.returncode, 0, r4.stderr)
+        spaced_hook = str((spaced_checkout / "fullsend-hook").resolve())
+        expected_quoted_prefix = f"'{spaced_hook}'"
+        claude_spaced = json.loads((target_home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        claude_spaced_cmd = claude_spaced["hooks"]["PreToolUse"][1]["hooks"][0]["command"]
+        self.assertEqual(claude_spaced_cmd, f"{expected_quoted_prefix} --harness claude")
+        codex_spaced = json.loads((custom_codex / "hooks.json").read_text(encoding="utf-8"))
+        codex_spaced_cmd = codex_spaced["hooks"]["PreToolUse"][1]["hooks"][0]["command"]
+        self.assertEqual(codex_spaced_cmd, f"{expected_quoted_prefix} --harness codex")
+        agy_spaced = json.loads((agy_profile / "config" / "hooks.json").read_text(encoding="utf-8"))
+        agy_spaced_cmd = agy_spaced["full-send"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertEqual(agy_spaced_cmd, f"{expected_quoted_prefix} --harness antigravity")
+        self.assertEqual(
+            extract_toml_hooks_state_blocks((custom_codex / "config.toml").read_text(encoding="utf-8")),
+            {
+                unrelated_post_key: unrelated_post_hash,
+                f"{canon_hooks_json}:pre_tool_use:1:0": independent_codex_trust_hash(
+                    "PreToolUse", "Bash", codex_spaced_cmd
+                ),
+                f"{canon_hooks_json}:user_prompt_submit:0:0": independent_codex_trust_hash(
+                    "UserPromptSubmit", None, f"{expected_quoted_prefix} --harness codex"
+                ),
+            },
+        )
+        sh_probe = subprocess.run(
+            ["/bin/sh", "-c", agy_spaced_cmd],
+            input='{"hook_event_name":"PreToolUse","tool_name":"run_command","tool_input":{"CommandLine":"echo ok"}}',
+            cwd=str(REPO_ROOT),
+            env={
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(target_home),
+                "TMPDIR": str(tmp_dir),
+                "T3CODE_MANAGED": "1",
+                "T3CODE_THREAD_ID": "thr-unmarked-spaced",
+            },
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(sh_probe.returncode, 0, sh_probe.stderr)
+        self.assertEqual(json.loads(sh_probe.stdout), {"decision": "allow"})
+
     def test_codex_pinned_trusted_hash_and_shadow_home_outcomes(self) -> None:
         # 1. Verify pinned vectors in codex_trust.json independently
         pinned = json.loads((FIXTURES_DIR / "codex_trust.json").read_text(encoding="utf-8"))
@@ -589,6 +646,48 @@ class FullsendInstallHooksTest(unittest.TestCase):
             expected_hooks_doc,
         )
         self.assertEqual(snapshot_directory(helper_profile / "config"), helper_before)
+
+        # Relative --antigravity-profile, --codex-shadow-home, and CODEX_HOME resolve beneath --home (not cwd)
+        rel_agy = target_home / "rel-agent"
+        (rel_agy / "config").mkdir(parents=True)
+        rel_codex = target_home / "rel-codex"
+        rel_codex.mkdir(parents=True)
+        proc_rel_boot = run_installer(
+            ["--home", str(target_home), "--antigravity-profile", "rel-agent"],
+            env_home=env_home,
+            tmp_dir=tmp_dir,
+            extra_env={"CODEX_HOME": "rel-codex"},
+        )
+        self.assertEqual(proc_rel_boot.returncode, 0, proc_rel_boot.stderr)
+        self.assertEqual(
+            json.loads((rel_agy / "config" / "hooks.json").read_text(encoding="utf-8")),
+            expected_hooks_doc,
+        )
+        expected_codex_cmd = f"{resolved_hook} --harness codex"
+        self.assertEqual(
+            json.loads((rel_codex / "hooks.json").read_text(encoding="utf-8")),
+            {
+                "hooks": {
+                    "UserPromptSubmit": [
+                        {"hooks": [{"type": "command", "command": expected_codex_cmd}]}
+                    ],
+                    "PreToolUse": [
+                        {"matcher": "Bash", "hooks": [{"type": "command", "command": expected_codex_cmd}]}
+                    ],
+                }
+            },
+        )
+        rel_shadow = target_home / "rel-shadow"
+        rel_shadow.mkdir(parents=True)
+        shutil.copy2(rel_codex / "hooks.json", rel_shadow / "hooks.json")
+        shutil.copy2(rel_codex / "config.toml", rel_shadow / "config.toml")
+        proc_rel_shadow = run_installer(
+            ["--home", str(target_home), "--codex-shadow-home", "rel-shadow"],
+            env_home=env_home,
+            tmp_dir=tmp_dir,
+            extra_env={"CODEX_HOME": "rel-codex"},
+        )
+        self.assertEqual(proc_rel_shadow.returncode, 0, proc_rel_shadow.stderr)
 
 
 if __name__ == "__main__":

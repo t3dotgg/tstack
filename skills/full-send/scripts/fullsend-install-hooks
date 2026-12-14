@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import sys
 import tempfile
@@ -95,7 +96,14 @@ def _expand_against_home(raw_path: str, home_dir: str) -> str:
 
 
 def _resolve_from_home(raw_path: str, home_dir: str) -> str:
-    return os.path.abspath(_expand_against_home(raw_path, home_dir))
+    expanded = _expand_against_home(raw_path, home_dir)
+    if not os.path.isabs(expanded):
+        return os.path.normpath(os.path.join(home_dir, expanded))
+    return os.path.abspath(expanded)
+
+
+def _format_hook_command(resolved_hook: str, harness: str) -> str:
+    return "%s --harness %s" % (shlex.quote(resolved_hook), harness)
 
 
 def parse_cli(argv: Sequence[str], env: Dict[str, str]) -> CliOptions:
@@ -891,7 +899,7 @@ def wire_claude_and_grok(target_home: str, resolved_hook: str) -> str:
     else:
         raise ValueError("%s: 'hooks' must be a JSON object" % settings_path)
 
-    cmd = "%s --harness claude" % resolved_hook
+    cmd = _format_hook_command(resolved_hook, "claude")
     _upsert_hook_event_groups(
         hooks_map,
         "UserPromptSubmit",
@@ -1029,9 +1037,8 @@ def _verify_codex_shadow_home(
     if not os.path.exists(shadow_hooks):
         sys.stderr.write("Codex shadow home missing file: %s\n" % shadow_hooks)
         ok = False
-    elif _same_file_or_equal_bytes(shadow_hooks, primary_hooks_path):
-        pass
     else:
+        same_hooks = _same_file_or_equal_bytes(shadow_hooks, primary_hooks_path)
         try:
             s_doc = load_json_object(shadow_hooks)
             s_hooks_map = s_doc.get("hooks")
@@ -1068,17 +1075,18 @@ def _verify_codex_shadow_home(
                         hk = compute_codex_hook_key(s_canon, ev_name, gi, hi)
                         hh = compute_codex_hook_hash(ev_name, m_str, hnd)
                         bucket.append((hk, hh))
-            if bad_fs or len(found_ups) != 1 or len(found_pre) != 1:
-                sys.stderr.write("Codex shadow home stale file: %s\n" % shadow_hooks)
-                ok = False
-            else:
+            if not bad_fs and len(found_ups) == 1 and len(found_pre) == 1:
                 shadow_own_hashes = {
                     found_ups[0][0]: found_ups[0][1],
                     found_pre[0][0]: found_pre[0][1],
                 }
+            elif not same_hooks:
+                sys.stderr.write("Codex shadow home stale file: %s\n" % shadow_hooks)
+                ok = False
         except Exception:
-            sys.stderr.write("Codex shadow home stale file: %s\n" % shadow_hooks)
-            ok = False
+            if not same_hooks:
+                sys.stderr.write("Codex shadow home stale file: %s\n" % shadow_hooks)
+                ok = False
 
     if not os.path.exists(shadow_config):
         sys.stderr.write("Codex shadow home missing file: %s\n" % shadow_config)
@@ -1145,7 +1153,7 @@ def wire_codex(
     else:
         raise ValueError("%s: 'hooks' must be a JSON object" % hooks_path)
 
-    cmd = "%s --harness codex" % resolved_hook
+    cmd = _format_hook_command(resolved_hook, "codex")
     ups_handler = {"type": "command", "command": cmd}
     pre_handler = {"type": "command", "command": cmd}
 
@@ -1233,7 +1241,7 @@ def _antigravity_profile_eligible_by_discovery(profile_dir: str) -> bool:
 def _wire_single_antigravity_profile(profile_dir: str, resolved_hook: str) -> None:
     hooks_path = os.path.join(profile_dir, "config", "hooks.json")
     doc = load_json_object(hooks_path)
-    cmd = "%s --harness antigravity" % resolved_hook
+    cmd = _format_hook_command(resolved_hook, "antigravity")
 
     # Remove any stray full-send handlers under other named hook entries or UserPromptSubmit
     for hook_name in list(doc.keys()):

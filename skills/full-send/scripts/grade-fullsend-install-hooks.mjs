@@ -59,6 +59,12 @@ function isFullsendCmd(cmd) {
   return typeof cmd === "string" && FULLSEND_CMD_RE.test(cmd);
 }
 
+function shellQuotePath(p) {
+  if (p.length === 0) return "''";
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(p)) return p;
+  return `'${p.replaceAll("'", "'\"'\"'")}'`;
+}
+
 function matcherMatchesTool(matcher, toolName) {
   if (matcher === undefined || matcher === null) return true;
   if (typeof matcher !== "string") return false;
@@ -991,7 +997,7 @@ function evaluateCase(layer, caseInput) {
     const no_stray_temp_files = !hasStrayTempFiles(inspectedDirs, preExistingPaths);
 
     // Claude & Grok check
-    const expectedClaudeCmd = `${lastResolvedHook} --harness claude`;
+    const expectedClaudeCmd = `${shellQuotePath(lastResolvedHook)} --harness claude`;
     let claude_wired = false;
     let claudeParsed = null;
     try {
@@ -1032,7 +1038,7 @@ function evaluateCase(layer, caseInput) {
     const grok_untouched = deepEqual(preGrokSnapshot, snapshotTree(grokDir));
 
     // Codex check
-    const expectedCodexCmd = `${lastResolvedHook} --harness codex`;
+    const expectedCodexCmd = `${shellQuotePath(lastResolvedHook)} --harness codex`;
     let codex_status = "invalid";
     let codex_trusted_hash_valid = false;
     let codexHooksParsed = null;
@@ -1186,7 +1192,7 @@ function evaluateCase(layer, caseInput) {
     }
 
     // Antigravity check
-    const expectedAgyCmd = `${lastResolvedHook} --harness antigravity`;
+    const expectedAgyCmd = `${shellQuotePath(lastResolvedHook)} --harness antigravity`;
     const wiredIds = [];
     const untouchedIds = [];
     let antigravity_unrelated_preserved = true;
