@@ -1,0 +1,1369 @@
+#!/bin/sh
+# Standalone full-send enforcement hook installer (L5).
+# Self-contained POSIX /bin/sh + Python 3 stdlib executable.
+# Usage: fullsend-install-hooks [--home <dir>] [--codex-shadow-home <dir>] [--antigravity-profile <dir>]...
+
+if command -v python3 >/dev/null 2>&1; then
+    exec python3 -BS -c '
+import sys
+script_path = sys.argv[1]
+text = open(script_path, "r", encoding="utf-8").read()
+begin = "\n# >>> FULLSEND_INSTALL_HOOKS_PY >>>\n"
+end = "\n# <<< FULLSEND_INSTALL_HOOKS_PY <<<\n"
+lo = text.index(begin) + len(begin)
+hi = text.rindex(end)
+pad = "\n" * text[:lo].count("\n")
+sys.argv = [script_path] + sys.argv[2:]
+exec(compile(pad + text[lo:hi] + "\n", script_path, "exec"), {"__name__": "__main__", "__file__": script_path})
+' "$0" "$@"
+fi
+
+printf 'fullsend-install-hooks: python3 is required on PATH\n' >&2
+exit 1
+
+: <<'__FULLSEND_INSTALL_HOOKS_EOF__'
+# >>> FULLSEND_INSTALL_HOOKS_PY >>>
+import errno
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
+
+FULLSEND_CMD_RE = re.compile(r'(?:^|[\s"\'/\\])fullsend-hook(?=$|[\s"\'])')
+
+CLAUDE_SHELL_MATCHER = "Bash|run_terminal_command"
+CODEX_SHELL_MATCHER = "Bash"
+ANTIGRAVITY_SHELL_MATCHER = "run_command"
+
+CODEX_EVENT_SNAKE = {
+    "PreToolUse": "pre_tool_use",
+    "PermissionRequest": "permission_request",
+    "PostToolUse": "post_tool_use",
+    "PostToolUseFailure": "post_tool_use_failure",
+    "SessionStart": "session_start",
+    "SessionEnd": "session_end",
+    "UserPromptSubmit": "user_prompt_submit",
+    "Stop": "stop",
+    "SubagentStart": "subagent_start",
+    "SubagentStop": "subagent_stop",
+    "PreCompact": "pre_compact",
+    "Notification": "notification",
+}
+
+
+def _codex_event_to_snake(event_json_name: str) -> str:
+    known = CODEX_EVENT_SNAKE.get(event_json_name)
+    if known is not None:
+        return known
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", event_json_name).lower()
+CODEX_TOOL_EVENTS = frozenset({
+    "PreToolUse",
+    "PermissionRequest",
+    "PostToolUse",
+})
+CODEX_DEFAULT_TIMEOUT_SEC = 600
+CODEX_OPTIONAL_HANDLER_FIELDS = (
+    "statusMessage",
+    "onFailure",
+    "additionalContextLimit",
+)
+
+
+class CliOptions(NamedTuple):
+    target_home: str
+    codex_shadow_home: Optional[str]
+    antigravity_profiles: Tuple[str, ...]
+
+
+def _usage() -> str:
+    return (
+        "Usage: fullsend-install-hooks "
+        "[--home <dir>] [--codex-shadow-home <dir>] [--antigravity-profile <dir>]...\n"
+    )
+
+
+def _expand_against_home(raw_path: str, home_dir: str) -> str:
+    if raw_path == "~":
+        return home_dir
+    if raw_path.startswith("~/") or raw_path.startswith("~\\"):
+        return os.path.join(home_dir, raw_path[2:])
+    return raw_path
+
+
+def _resolve_from_home(raw_path: str, home_dir: str) -> str:
+    return os.path.abspath(_expand_against_home(raw_path, home_dir))
+
+
+def parse_cli(argv: Sequence[str], env: Dict[str, str]) -> CliOptions:
+    home_raw: Optional[str] = None
+    shadow_raw: Optional[str] = None
+    agy_raw: List[str] = []
+
+    idx = 1
+    total = len(argv)
+    while idx < total:
+        arg = argv[idx]
+        if arg in ("-h", "--help"):
+            sys.stdout.write(_usage())
+            sys.exit(0)
+        if arg == "--home":
+            if idx + 1 >= total:
+                raise ValueError("missing value after --home")
+            home_raw = argv[idx + 1]
+            idx += 2
+            continue
+        if arg.startswith("--home="):
+            home_raw = arg.split("=", 1)[1]
+            idx += 1
+            continue
+        if arg == "--codex-shadow-home":
+            if idx + 1 >= total:
+                raise ValueError("missing value after --codex-shadow-home")
+            shadow_raw = argv[idx + 1]
+            idx += 2
+            continue
+        if arg.startswith("--codex-shadow-home="):
+            shadow_raw = arg.split("=", 1)[1]
+            idx += 1
+            continue
+        if arg == "--antigravity-profile":
+            if idx + 1 >= total:
+                raise ValueError("missing value after --antigravity-profile")
+            agy_raw.append(argv[idx + 1])
+            idx += 2
+            continue
+        if arg.startswith("--antigravity-profile="):
+            agy_raw.append(arg.split("=", 1)[1])
+            idx += 1
+            continue
+        raise ValueError("unrecognized argument: %s" % arg)
+
+    if home_raw is not None:
+        if not home_raw.strip():
+            raise ValueError("--home must not be empty")
+        target_home = os.path.abspath(home_raw)
+    else:
+        env_home = env.get("HOME", "").strip()
+        if not env_home:
+            raise ValueError("--home was not provided and HOME is unset")
+        target_home = os.path.abspath(env_home)
+
+    if shadow_raw is not None and not shadow_raw.strip():
+        raise ValueError("--codex-shadow-home must not be empty")
+    codex_shadow = _resolve_from_home(shadow_raw, target_home) if shadow_raw is not None else None
+
+    resolved_profiles: List[str] = []
+    for item in agy_raw:
+        if not item.strip():
+            raise ValueError("--antigravity-profile must not be empty")
+        resolved_profiles.append(_resolve_from_home(item, target_home))
+
+    return CliOptions(
+        target_home=target_home,
+        codex_shadow_home=codex_shadow,
+        antigravity_profiles=tuple(resolved_profiles),
+    )
+
+
+def is_fullsend_command(cmd: Any) -> bool:
+    return isinstance(cmd, str) and bool(FULLSEND_CMD_RE.search(cmd))
+
+
+def _matcher_matches_tool(matcher: Any, tool_name: str) -> bool:
+    if matcher is None:
+        return True
+    if not isinstance(matcher, str):
+        return False
+    stripped = matcher.strip()
+    if stripped == "" or stripped == "*":
+        return True
+    if re.fullmatch(r"[A-Za-z0-9_,\-| ]+", stripped):
+        tokens = [part.strip() for part in re.split(r"[|,]", stripped)]
+        return tool_name in tokens
+    try:
+        return re.search(stripped, tool_name) is not None
+    except re.error:
+        return False
+
+
+def atomic_write_text(target_path: str, content: str) -> bool:
+    """Write UTF-8 text atomically in target_path's directory; returns True if modified/created."""
+    encoded = content.encode("utf-8")
+    parent_dir = os.path.dirname(target_path)
+    os.makedirs(parent_dir, exist_ok=True)
+
+    existing_mode = 0o600
+    try:
+        lst = os.lstat(target_path)
+        if not stat.S_ISLNK(lst.st_mode) and stat.S_ISREG(lst.st_mode):
+            existing_mode = stat.S_IMODE(lst.st_mode) or 0o600
+            with open(target_path, "rb") as fh:
+                if fh.read() == encoded:
+                    return False
+    except FileNotFoundError:
+        pass
+
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=".fullsend-install-", suffix=".tmp", dir=parent_dir)
+    try:
+        with os.fdopen(tmp_fd, "wb") as out_fh:
+            out_fh.write(encoded)
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+        os.chmod(tmp_path, existing_mode)
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def load_json_object(path: str) -> Dict[str, Any]:
+    if not os.path.exists(path):
+        return {}
+    with open(path, "r", encoding="utf-8") as fh:
+        raw = fh.read()
+    if not raw.strip():
+        return {}
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("%s must contain a JSON object" % path)
+    return parsed
+
+
+def format_json(doc: Dict[str, Any]) -> str:
+    return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+
+
+def _upsert_hook_event_groups(
+    events_map: Dict[str, Any],
+    event_name: str,
+    target_handler: Dict[str, Any],
+    desired_matcher: Optional[str],
+    matcher_ok_fn: Callable[[Any], bool],
+) -> Tuple[int, int]:
+    """Update or insert exactly one full-send handler in events_map[event_name], preserving all
+    unrelated groups and handlers. Returns (group_index, hook_index) of the wired handler."""
+    raw_groups = events_map.get(event_name)
+    if raw_groups is None:
+        groups: List[Any] = []
+    elif isinstance(raw_groups, list):
+        groups = list(raw_groups)
+    else:
+        raise ValueError("%s in hooks config must be a JSON array" % event_name)
+
+    placed: Optional[Tuple[int, int]] = None
+    cleaned_groups: List[Any] = []
+
+    for grp in groups:
+        if not isinstance(grp, dict) or not isinstance(grp.get("hooks"), list):
+            cleaned_groups.append(grp)
+            continue
+
+        orig_hooks: List[Any] = grp["hooks"]
+        has_fs = any(isinstance(h, dict) and is_fullsend_command(h.get("command")) for h in orig_hooks)
+        if not has_fs:
+            cleaned_groups.append(grp)
+            continue
+
+        has_other = any(not (isinstance(h, dict) and is_fullsend_command(h.get("command"))) for h in orig_hooks)
+        new_grp = dict(grp)
+        new_hooks: List[Any] = []
+
+        can_reuse_here = placed is None and (not has_other or matcher_ok_fn(grp.get("matcher")))
+        for h in orig_hooks:
+            if isinstance(h, dict) and is_fullsend_command(h.get("command")):
+                if can_reuse_here and placed is None:
+                    hi = len(new_hooks)
+                    new_hooks.append(dict(target_handler))
+                    placed = (len(cleaned_groups), hi)
+                # Drop any extra/misplaced full-send duplicates
+            else:
+                new_hooks.append(h)
+
+        if not new_hooks:
+            continue
+
+        if placed is not None and placed[0] == len(cleaned_groups) and not has_other:
+            if desired_matcher is None:
+                new_grp.pop("matcher", None)
+            else:
+                new_grp["matcher"] = desired_matcher
+
+        new_grp["hooks"] = new_hooks
+        cleaned_groups.append(new_grp)
+
+    if placed is None:
+        fresh_grp: Dict[str, Any] = {}
+        if desired_matcher is not None:
+            fresh_grp["matcher"] = desired_matcher
+        fresh_grp["hooks"] = [dict(target_handler)]
+        placed = (len(cleaned_groups), 0)
+        cleaned_groups.append(fresh_grp)
+
+    events_map[event_name] = cleaned_groups
+    return placed
+
+
+def _strip_fullsend_from_event_groups(events_map: Dict[str, Any], event_name: str) -> None:
+    raw_groups = events_map.get(event_name)
+    if not isinstance(raw_groups, list):
+        return
+    kept_groups: List[Any] = []
+    changed = False
+    for grp in raw_groups:
+        if not isinstance(grp, dict) or not isinstance(grp.get("hooks"), list):
+            kept_groups.append(grp)
+            continue
+        kept_hooks = [
+            h for h in grp["hooks"]
+            if not (isinstance(h, dict) and is_fullsend_command(h.get("command")))
+        ]
+        if len(kept_hooks) != len(grp["hooks"]):
+            changed = True
+        if kept_hooks:
+            updated_grp = dict(grp)
+            updated_grp["hooks"] = kept_hooks
+            kept_groups.append(updated_grp)
+    if not changed:
+        return
+    if kept_groups:
+        events_map[event_name] = kept_groups
+    else:
+        events_map.pop(event_name, None)
+
+
+# --- Codex Hook Hash & Minimal TOML Reader / Byte-Preserving Section Editor ---
+
+def compute_codex_hook_hash(
+    event_json_name: str,
+    group_matcher: Optional[str],
+    handler: Dict[str, Any],
+) -> str:
+    """Compute the exact sha256:... fingerprint Codex's codex_hooks + codex_config::fingerprint
+    computes for a single command hook handler."""
+    event_snake = _codex_event_to_snake(event_json_name)
+    timeout_raw = handler.get("timeout")
+    timeout_val = CODEX_DEFAULT_TIMEOUT_SEC if timeout_raw is None else int(timeout_raw)
+    async_raw = handler.get("async")
+    async_val = False if async_raw is None else bool(async_raw)
+
+    norm_handler: Dict[str, Any] = {
+        "async": async_val,
+        "command": handler["command"],
+        "timeout": timeout_val,
+        "type": handler.get("type", "command"),
+    }
+    for opt_field in CODEX_OPTIONAL_HANDLER_FIELDS:
+        val = handler.get(opt_field)
+        if val is not None:
+            norm_handler[opt_field] = val
+
+    identity: Dict[str, Any] = {
+        "event_name": event_snake,
+        "hooks": [norm_handler],
+    }
+    if event_json_name in CODEX_TOOL_EVENTS and isinstance(group_matcher, str):
+        identity["matcher"] = group_matcher
+
+    canonical = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return "sha256:" + digest
+
+
+def compute_codex_hook_key(canonical_hooks_json_path: str, event_json_name: str, group_idx: int, hook_idx: int) -> str:
+    return "%s:%s:%d:%d" % (
+        canonical_hooks_json_path,
+        _codex_event_to_snake(event_json_name),
+        group_idx,
+        hook_idx,
+    )
+
+
+def _toml_quote_basic(text: str) -> str:
+    return json.dumps(text, ensure_ascii=False)
+
+
+def _toml_unescape_basic(body: str, multiline: bool) -> str:
+    out: List[str] = []
+    idx = 0
+    length = len(body)
+    if multiline:
+        if body.startswith("\r\n"):
+            idx = 2
+        elif body.startswith("\n"):
+            idx = 1
+    while idx < length:
+        ch = body[idx]
+        if ch != "\\":
+            out.append(ch)
+            idx += 1
+            continue
+        idx += 1
+        if idx >= length:
+            raise ValueError("unterminated escape in TOML string")
+        esc = body[idx]
+        idx += 1
+        if multiline and esc in (" ", "\t", "\r", "\n"):
+            if esc == "\r" and idx < length and body[idx] == "\n":
+                idx += 1
+            elif esc in (" ", "\t"):
+                while idx < length and body[idx] in (" ", "\t"):
+                    idx += 1
+                if idx < length and body[idx] == "\r":
+                    idx += 1
+                if idx < length and body[idx] == "\n":
+                    idx += 1
+            while idx < length and body[idx] in (" ", "\t", "\r", "\n"):
+                idx += 1
+            continue
+        if esc == "b":
+            out.append("\b")
+        elif esc == "t":
+            out.append("\t")
+        elif esc == "n":
+            out.append("\n")
+        elif esc == "f":
+            out.append("\f")
+        elif esc == "r":
+            out.append("\r")
+        elif esc == '"':
+            out.append('"')
+        elif esc == "\\":
+            out.append("\\")
+        elif esc == "u":
+            hex_s = body[idx : idx + 4]
+            if len(hex_s) != 4:
+                raise ValueError("short \\u escape in TOML")
+            out.append(chr(int(hex_s, 16)))
+            idx += 4
+        elif esc == "U":
+            hex_s = body[idx : idx + 8]
+            if len(hex_s) != 8:
+                raise ValueError("short \\U escape in TOML")
+            out.append(chr(int(hex_s, 16)))
+            idx += 8
+        else:
+            out.append(esc)
+    return "".join(out)
+
+
+def _scan_toml_string(src: str, pos: int) -> Tuple[str, int]:
+    """Parse a TOML string literal starting at pos ('"' or \"'\"). Returns (decoded_value, next_pos)."""
+    length = len(src)
+    if src.startswith('"""', pos):
+        idx = pos + 3
+        while idx < length:
+            if src[idx] == "\\":
+                idx += 2
+                continue
+            if src.startswith('"""', idx):
+                end_quotes = idx
+                while end_quotes + 3 < length and src[end_quotes + 3] == '"':
+                    end_quotes += 1
+                raw_body = src[pos + 3 : end_quotes]
+                return _toml_unescape_basic(raw_body, True), end_quotes + 3
+            idx += 1
+        raise ValueError("unterminated multiline basic TOML string")
+
+    if src.startswith("'''", pos):
+        idx = pos + 3
+        end = src.find("'''", idx)
+        if end == -1:
+            raise ValueError("unterminated multiline literal TOML string")
+        while end + 3 < length and src[end + 3] == "'":
+            end += 1
+        raw_body = src[pos + 3 : end]
+        if raw_body.startswith("\r\n"):
+            raw_body = raw_body[2:]
+        elif raw_body.startswith("\n"):
+            raw_body = raw_body[1:]
+        return raw_body, end + 3
+
+    quote = src[pos]
+    if quote == '"':
+        idx = pos + 1
+        while idx < length:
+            ch = src[idx]
+            if ch == "\\":
+                idx += 2
+                continue
+            if ch == '"':
+                return _toml_unescape_basic(src[pos + 1 : idx], False), idx + 1
+            if ch == "\n":
+                raise ValueError("newline inside single-line basic TOML string")
+            idx += 1
+        raise ValueError("unterminated basic TOML string")
+
+    if quote == "'":
+        idx = pos + 1
+        end = src.find("'", idx)
+        nl = src.find("\n", idx)
+        if end == -1 or (nl != -1 and nl < end):
+            raise ValueError("unterminated literal TOML string")
+        return src[idx:end], end + 1
+
+    raise ValueError("expected quote at %d" % pos)
+
+
+def _skip_ws(src: str, pos: int) -> int:
+    length = len(src)
+    while pos < length and src[pos] in (" ", "\t"):
+        pos += 1
+    return pos
+
+
+def _parse_toml_dotted_key(src: str, pos: int) -> Tuple[List[str], int]:
+    parts: List[str] = []
+    length = len(src)
+    while True:
+        pos = _skip_ws(src, pos)
+        if pos >= length:
+            raise ValueError("unexpected end of TOML key")
+        ch = src[pos]
+        if ch in ('"', "'"):
+            seg, pos = _scan_toml_string(src, pos)
+            parts.append(seg)
+        else:
+            start = pos
+            while pos < length and (src[pos].isalnum() or src[pos] in ("_", "-")):
+                pos += 1
+            if pos == start:
+                raise ValueError("invalid TOML bare key at %d" % pos)
+            parts.append(src[start:pos])
+        pos = _skip_ws(src, pos)
+        if pos < length and src[pos] == ".":
+            pos += 1
+            continue
+        break
+    return parts, pos
+
+
+def _advance_toml_logical_line(src: str, pos: int) -> int:
+    """Advance past one non-header logical TOML statement/comment (respecting multiline strings
+    and bracketed arrays/inline tables) up to and including its trailing newline."""
+    length = len(src)
+    bracket_depth = 0
+    brace_depth = 0
+    idx = pos
+    while idx < length:
+        ch = src[idx]
+        if ch in ('"', "'"):
+            _, idx = _scan_toml_string(src, idx)
+            continue
+        if ch == "#":
+            nl = src.find("\n", idx)
+            if nl == -1:
+                return length
+            if bracket_depth == 0 and brace_depth == 0:
+                return nl + 1
+            idx = nl + 1
+            continue
+        if ch == "[":
+            bracket_depth += 1
+            idx += 1
+            continue
+        if ch == "]":
+            if bracket_depth > 0:
+                bracket_depth -= 1
+            idx += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+            idx += 1
+            continue
+        if ch == "}":
+            if brace_depth > 0:
+                brace_depth -= 1
+            idx += 1
+            continue
+        if ch == "\n" and bracket_depth == 0 and brace_depth == 0:
+            return idx + 1
+        idx += 1
+    return length
+
+
+class TomlSection(NamedTuple):
+    kind: str  # "root", "table", "array_table"
+    path: Tuple[str, ...]
+    header_raw: str
+    body_raw: str
+
+
+def split_toml_sections(src: str) -> List[TomlSection]:
+    """Split a TOML document into exact contiguous sections so header_raw+body_raw concatenates
+    back to src byte-for-byte."""
+    sections: List[TomlSection] = []
+    cur_kind = "root"
+    cur_path: Tuple[str, ...] = ()
+    cur_header = ""
+    body_start = 0
+
+    pos = 0
+    length = len(src)
+    while pos < length:
+        ws_pos = _skip_ws(src, pos)
+        if ws_pos < length and src[ws_pos] == "[":
+            is_array = ws_pos + 1 < length and src[ws_pos + 1] == "["
+            key_start = ws_pos + (2 if is_array else 1)
+            try:
+                key_parts, after_key = _parse_toml_dotted_key(src, key_start)
+                after_key = _skip_ws(src, after_key)
+                closer = "]]" if is_array else "]"
+                if src.startswith(closer, after_key):
+                    tail_pos = _skip_ws(src, after_key + len(closer))
+                    if tail_pos >= length or src[tail_pos] in ("#", "\r", "\n"):
+                        nl = src.find("\n", tail_pos)
+                        line_end = length if nl == -1 else nl + 1
+                        sections.append(TomlSection(cur_kind, cur_path, cur_header, src[body_start:pos]))
+                        cur_kind = "array_table" if is_array else "table"
+                        cur_path = tuple(key_parts)
+                        cur_header = src[pos:line_end]
+                        body_start = line_end
+                        pos = line_end
+                        continue
+            except ValueError:
+                pass
+        pos = _advance_toml_logical_line(src, pos)
+
+    sections.append(TomlSection(cur_kind, cur_path, cur_header, src[body_start:length]))
+    return sections
+
+
+def _parse_toml_scalar_or_inline(src: str, pos: int) -> Tuple[Any, int]:
+    """Parse a TOML value needed for reading hooks.state tables (strings, booleans, inline tables,
+    arrays, or raw scalar tokens)."""
+    length = len(src)
+    pos = _skip_ws(src, pos)
+    if pos >= length:
+        return None, pos
+    ch = src[pos]
+    if ch in ('"', "'"):
+        return _scan_toml_string(src, pos)
+    if ch == "{":
+        pos += 1
+        obj: Dict[str, Any] = {}
+        while pos < length:
+            while pos < length and src[pos] in (" ", "\t", "\r", "\n"):
+                pos += 1
+            if pos < length and src[pos] == "#":
+                nl = src.find("\n", pos)
+                pos = length if nl == -1 else nl + 1
+                continue
+            if pos >= length or src[pos] == "}":
+                pos = min(pos + 1, length)
+                break
+            k_parts, pos = _parse_toml_dotted_key(src, pos)
+            pos = _skip_ws(src, pos)
+            if pos < length and src[pos] == "=":
+                pos += 1
+            val, pos = _parse_toml_scalar_or_inline(src, pos)
+            _assign_nested_dict(obj, k_parts, val)
+            pos = _skip_ws(src, pos)
+            if pos < length and src[pos] == ",":
+                pos += 1
+        return obj, pos
+    if ch == "[":
+        pos += 1
+        arr: List[Any] = []
+        while pos < length:
+            while pos < length and src[pos] in (" ", "\t", "\r", "\n"):
+                pos += 1
+            if pos < length and src[pos] == "#":
+                nl = src.find("\n", pos)
+                pos = length if nl == -1 else nl + 1
+                continue
+            if pos >= length or src[pos] == "]":
+                pos = min(pos + 1, length)
+                break
+            val, pos = _parse_toml_scalar_or_inline(src, pos)
+            arr.append(val)
+            pos = _skip_ws(src, pos)
+            if pos < length and src[pos] == ",":
+                pos += 1
+        return arr, pos
+
+    start = pos
+    while pos < length and src[pos] not in ("\r", "\n", "#", ",", "}", "]"):
+        pos += 1
+    token = src[start:pos].strip()
+    if token == "true":
+        return True, pos
+    if token == "false":
+        return False, pos
+    return token, pos
+
+
+def _assign_nested_dict(root: Dict[str, Any], key_parts: Sequence[str], value: Any) -> None:
+    cur = root
+    for seg in key_parts[:-1]:
+        nxt = cur.get(seg)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[seg] = nxt
+        cur = nxt
+    leaf = key_parts[-1]
+    existing = cur.get(leaf)
+    if isinstance(existing, dict) and isinstance(value, dict):
+        for k, v in value.items():
+            existing[k] = v
+    else:
+        cur[leaf] = value
+
+
+def parse_toml_hooks_state(src: str) -> Dict[str, Dict[str, Any]]:
+    """Extract hooks.state mapping {hook_key: {trusted_hash: ..., ...}} from any valid TOML layout."""
+    doc: Dict[str, Any] = {}
+    for sec in split_toml_sections(src):
+        if sec.kind == "array_table":
+            continue
+        base_path = list(sec.path)
+        body = sec.body_raw
+        pos = 0
+        length = len(body)
+        while pos < length:
+            line_end = _advance_toml_logical_line(body, pos)
+            stmt = body[pos:line_end]
+            pos = line_end
+            s_pos = _skip_ws(stmt, 0)
+            if s_pos >= len(stmt) or stmt[s_pos] in ("#", "\r", "\n"):
+                continue
+            try:
+                k_parts, after_k = _parse_toml_dotted_key(stmt, s_pos)
+                after_k = _skip_ws(stmt, after_k)
+                if after_k < len(stmt) and stmt[after_k] == "=":
+                    val, _ = _parse_toml_scalar_or_inline(stmt, after_k + 1)
+                    _assign_nested_dict(doc, base_path + k_parts, val)
+            except ValueError:
+                continue
+
+    hooks_tbl = doc.get("hooks")
+    if not isinstance(hooks_tbl, dict):
+        return {}
+    state_tbl = hooks_tbl.get("state")
+    if not isinstance(state_tbl, dict):
+        return {}
+    result: Dict[str, Dict[str, Any]] = {}
+    for hk, hv in state_tbl.items():
+        if isinstance(hv, dict):
+            result[hk] = dict(hv)
+    return result
+
+
+def _update_hook_state_section_body(body_raw: str, desired_hash: str) -> str:
+    """Update or insert `trusted_hash = "..."` in a `[hooks.state."..."]` section body while
+    preserving any other keys, comments, and trailing blank lines."""
+    desired_line = "trusted_hash = %s" % _toml_quote_basic(desired_hash)
+    out_chunks: List[str] = []
+    pos = 0
+    length = len(body_raw)
+    replaced = False
+
+    while pos < length:
+        line_end = _advance_toml_logical_line(body_raw, pos)
+        chunk = body_raw[pos:line_end]
+        pos = line_end
+        s_pos = _skip_ws(chunk, 0)
+        if s_pos < len(chunk) and chunk[s_pos] not in ("#", "\r", "\n"):
+            try:
+                k_parts, after_k = _parse_toml_dotted_key(chunk, s_pos)
+                after_k = _skip_ws(chunk, after_k)
+                if k_parts == ["trusted_hash"] and after_k < len(chunk) and chunk[after_k] == "=":
+                    val, _ = _parse_toml_scalar_or_inline(chunk, after_k + 1)
+                    if not replaced:
+                        replaced = True
+                        if val == desired_hash:
+                            out_chunks.append(chunk)
+                        else:
+                            nl_suffix = "\r\n" if chunk.endswith("\r\n") else ("\n" if chunk.endswith("\n") else "\n")
+                            out_chunks.append(chunk[:s_pos] + desired_line + nl_suffix)
+                    continue
+            except ValueError:
+                pass
+        out_chunks.append(chunk)
+
+    if not replaced:
+        # Insert desired_line before trailing blank lines so inter-section spacing stays clean
+        trailing_ws = ""
+        joined = "".join(out_chunks)
+        stripped = joined.rstrip(" \t\r\n")
+        if stripped:
+            trailing_ws = joined[len(stripped):]
+            if not trailing_ws.startswith("\n") and not trailing_ws.startswith("\r\n"):
+                trailing_ws = "\n" + trailing_ws
+            if "\n\n" in trailing_ws:
+                return stripped + "\n" + desired_line + "\n\n"
+            return stripped + "\n" + desired_line + "\n"
+        return desired_line + "\n" + joined
+
+    return "".join(out_chunks)
+
+
+def update_codex_config_toml(
+    existing_toml: str,
+    canonical_hooks_json_path: str,
+    desired_hashes: Dict[str, str],
+    surviving_unrelated_keys: Set[str],
+    stale_fullsend_keys: Set[str],
+    stale_fullsend_hashes: Set[str],
+) -> str:
+    """Update `[hooks.state."<key>"]` entries for full-send in place, strip any stale full-send
+    entries, and preserve every unrelated TOML setting, comment, and table byte-for-byte."""
+    sections = split_toml_sections(existing_toml)
+    seen_desired: Set[str] = set()
+    kept_chunks: List[str] = []
+    managed_prefixes = (
+        canonical_hooks_json_path + ":pre_tool_use:",
+        canonical_hooks_json_path + ":user_prompt_submit:",
+    )
+
+    for sec in sections:
+        if sec.kind == "table" and len(sec.path) == 3 and sec.path[0] == "hooks" and sec.path[1] == "state":
+            hkey = sec.path[2]
+            if hkey in desired_hashes:
+                if hkey in seen_desired:
+                    continue
+                seen_desired.add(hkey)
+                new_body = _update_hook_state_section_body(sec.body_raw, desired_hashes[hkey])
+                kept_chunks.append(sec.header_raw + new_body)
+                continue
+
+            sec_state = parse_toml_hooks_state(sec.header_raw + sec.body_raw).get(hkey, {})
+            sec_hash = sec_state.get("trusted_hash")
+            is_stale_key = (
+                hkey in stale_fullsend_keys
+                or (hkey.startswith(managed_prefixes) and hkey not in surviving_unrelated_keys)
+            )
+            is_stale_old_hash = (
+                isinstance(sec_hash, str)
+                and sec_hash in stale_fullsend_hashes
+                and hkey not in surviving_unrelated_keys
+            )
+            if is_stale_key or is_stale_old_hash:
+                continue
+
+        kept_chunks.append(sec.header_raw + sec.body_raw)
+
+    missing_keys = [k for k in sorted(desired_hashes.keys()) if k not in seen_desired]
+    result = "".join(kept_chunks)
+    if not missing_keys:
+        return result
+
+    append_blocks: List[str] = []
+    for k in missing_keys:
+        block = "[hooks.state.%s]\ntrusted_hash = %s\n" % (
+            _toml_quote_basic(k),
+            _toml_quote_basic(desired_hashes[k]),
+        )
+        append_blocks.append(block)
+
+    appended = "\n".join(append_blocks)
+    if not result.strip():
+        if result:
+            return result + ("" if result.endswith("\n") else "\n") + appended
+        return appended
+
+    if result.endswith("\n\n"):
+        return result + appended
+    if result.endswith("\n"):
+        return result + "\n" + appended
+    return result + "\n\n" + appended
+
+
+# --- Per-Harness Wiring ---
+
+def wire_claude_and_grok(target_home: str, resolved_hook: str) -> str:
+    claude_dir = os.path.join(target_home, ".claude")
+    settings_path = os.path.join(claude_dir, "settings.json")
+    doc = load_json_object(settings_path)
+
+    raw_hooks = doc.get("hooks")
+    if raw_hooks is None:
+        hooks_map: Dict[str, Any] = {}
+    elif isinstance(raw_hooks, dict):
+        hooks_map = dict(raw_hooks)
+    else:
+        raise ValueError("%s: 'hooks' must be a JSON object" % settings_path)
+
+    cmd = "%s --harness claude" % resolved_hook
+    _upsert_hook_event_groups(
+        hooks_map,
+        "UserPromptSubmit",
+        target_handler={"type": "command", "command": cmd},
+        desired_matcher=None,
+        matcher_ok_fn=lambda m: m is None or (isinstance(m, str) and m.strip() in ("", "*")),
+    )
+    _upsert_hook_event_groups(
+        hooks_map,
+        "PreToolUse",
+        target_handler={"type": "command", "command": cmd, "onFailure": "block"},
+        desired_matcher=CLAUDE_SHELL_MATCHER,
+        matcher_ok_fn=lambda m: _matcher_matches_tool(m, "Bash") and _matcher_matches_tool(m, "run_terminal_command"),
+    )
+    doc["hooks"] = hooks_map
+    changed = atomic_write_text(settings_path, format_json(doc))
+    state_word = "updated" if changed else "already up to date"
+    sys.stdout.write(
+        "Claude/Grok: %s %s (UserPromptSubmit + PreToolUse [onFailure=block] -> %s)\n"
+        % (state_word, settings_path, cmd)
+    )
+    return settings_path
+
+
+def _inspect_existing_codex_hooks(
+    doc: Dict[str, Any],
+    canonical_hooks_path: str,
+) -> Tuple[Set[str], Set[str], Set[str]]:
+    """Return (unrelated_keys, pre_existing_fullsend_keys, pre_existing_fullsend_hashes) from a Codex hooks.json."""
+    unrelated_keys: Set[str] = set()
+    fs_keys: Set[str] = set()
+    fs_hashes: Set[str] = set()
+    hooks_map = doc.get("hooks")
+    if not isinstance(hooks_map, dict):
+        return unrelated_keys, fs_keys, fs_hashes
+    for ev_name, groups in hooks_map.items():
+        if not isinstance(ev_name, str) or not isinstance(groups, list):
+            continue
+        for gi, grp in enumerate(groups):
+            if not isinstance(grp, dict) or not isinstance(grp.get("hooks"), list):
+                continue
+            matcher = grp.get("matcher") if isinstance(grp.get("matcher"), str) else None
+            for hi, hnd in enumerate(grp["hooks"]):
+                if not isinstance(hnd, dict) or not isinstance(hnd.get("command"), str):
+                    continue
+                key = compute_codex_hook_key(canonical_hooks_path, ev_name, gi, hi)
+                if is_fullsend_command(hnd.get("command")):
+                    fs_keys.add(key)
+                    fs_hashes.add(compute_codex_hook_hash(ev_name, matcher, hnd))
+                else:
+                    unrelated_keys.add(key)
+    return unrelated_keys, fs_keys, fs_hashes
+
+
+def _discover_default_t3_codex_shadows(target_home: str, codex_home: str) -> List[str]:
+    """Discover T3-managed separate Codex homes beneath target_home without touching real HOME."""
+    real_primary = os.path.realpath(codex_home) if os.path.exists(codex_home) else os.path.abspath(codex_home)
+    candidates: List[str] = []
+    seen: Set[str] = set()
+
+    def add_candidate(raw_dir: str) -> None:
+        resolved = _resolve_from_home(raw_dir, target_home)
+        cmp_path = os.path.realpath(resolved) if os.path.exists(resolved) else resolved
+        if cmp_path == real_primary or resolved == os.path.abspath(codex_home):
+            return
+        if resolved not in seen:
+            seen.add(resolved)
+            candidates.append(resolved)
+
+    providers_codex_dir = os.path.join(target_home, ".t3", "userdata", "providers", "codex")
+    if os.path.isdir(providers_codex_dir):
+        try:
+            instance_names = sorted(os.listdir(providers_codex_dir))
+        except OSError:
+            instance_names = []
+        for inst_id in instance_names:
+            shadow_candidate = os.path.join(providers_codex_dir, inst_id, "shadow")
+            add_candidate(shadow_candidate)
+
+    t3_settings_path = os.path.join(target_home, ".t3", "userdata", "settings.json")
+    if os.path.isfile(t3_settings_path):
+        try:
+            t3_doc = load_json_object(t3_settings_path)
+        except Exception:
+            t3_doc = {}
+        instances = t3_doc.get("providerInstances")
+        if isinstance(instances, dict):
+            for inst_id in sorted(instances.keys()):
+                inst = instances[inst_id]
+                if not isinstance(inst, dict):
+                    continue
+                if inst.get("driver") != "codex" or inst.get("enabled") is False:
+                    continue
+                cfg = inst.get("config")
+                cfg_map = cfg if isinstance(cfg, dict) else {}
+                shadow_val = cfg_map.get("shadowHomePath")
+                if isinstance(shadow_val, str) and shadow_val.strip():
+                    add_candidate(shadow_val.strip())
+                elif cfg_map.get("setupMode") == "managed" and inst_id != "codex":
+                    add_candidate(os.path.join(providers_codex_dir, inst_id, "shadow"))
+                else:
+                    home_val = cfg_map.get("homePath")
+                    if isinstance(home_val, str) and home_val.strip():
+                        add_candidate(home_val.strip())
+
+    return candidates
+
+
+def _same_file_or_equal_bytes(path_a: str, path_b: str) -> bool:
+    try:
+        if os.path.samefile(path_a, path_b):
+            return True
+    except OSError:
+        return False
+    try:
+        with open(path_a, "rb") as fa, open(path_b, "rb") as fb:
+            return fa.read() == fb.read()
+    except OSError:
+        return False
+
+
+def _verify_codex_shadow_home(
+    shadow_dir: str,
+    primary_hooks_path: str,
+    primary_config_path: str,
+    expected_cmd: str,
+    primary_desired_hashes: Dict[str, str],
+) -> bool:
+    """Read-only verification that shadow_dir carries the same Codex full-send hooks and trust entries."""
+    shadow_hooks = os.path.join(shadow_dir, "hooks.json")
+    shadow_config = os.path.join(shadow_dir, "config.toml")
+    ok = True
+
+    shadow_own_hashes: Optional[Dict[str, str]] = None
+    if not os.path.exists(shadow_hooks):
+        sys.stderr.write("Codex shadow home missing file: %s\n" % shadow_hooks)
+        ok = False
+    elif _same_file_or_equal_bytes(shadow_hooks, primary_hooks_path):
+        pass
+    else:
+        try:
+            s_doc = load_json_object(shadow_hooks)
+            s_hooks_map = s_doc.get("hooks")
+            if not isinstance(s_hooks_map, dict):
+                raise ValueError("missing hooks object")
+            s_canon = os.path.join(os.path.realpath(shadow_dir), "hooks.json")
+            found_ups: List[Tuple[str, str]] = []
+            found_pre: List[Tuple[str, str]] = []
+            bad_fs = False
+            for ev_name, bucket, need_bash in (
+                ("UserPromptSubmit", found_ups, False),
+                ("PreToolUse", found_pre, True),
+            ):
+                grps = s_hooks_map.get(ev_name)
+                if not isinstance(grps, list):
+                    continue
+                for gi, grp in enumerate(grps):
+                    if not isinstance(grp, dict) or not isinstance(grp.get("hooks"), list):
+                        continue
+                    m_val = grp.get("matcher")
+                    m_str = m_val if isinstance(m_val, str) else None
+                    for hi, hnd in enumerate(grp["hooks"]):
+                        if not isinstance(hnd, dict):
+                            continue
+                        c_val = hnd.get("command")
+                        if not is_fullsend_command(c_val):
+                            continue
+                        if c_val != expected_cmd or hnd.get("type") != "command":
+                            bad_fs = True
+                            continue
+                        if need_bash and not _matcher_matches_tool(m_val, "Bash"):
+                            bad_fs = True
+                            continue
+                        hk = compute_codex_hook_key(s_canon, ev_name, gi, hi)
+                        hh = compute_codex_hook_hash(ev_name, m_str, hnd)
+                        bucket.append((hk, hh))
+            if bad_fs or len(found_ups) != 1 or len(found_pre) != 1:
+                sys.stderr.write("Codex shadow home stale file: %s\n" % shadow_hooks)
+                ok = False
+            else:
+                shadow_own_hashes = {
+                    found_ups[0][0]: found_ups[0][1],
+                    found_pre[0][0]: found_pre[0][1],
+                }
+        except Exception:
+            sys.stderr.write("Codex shadow home stale file: %s\n" % shadow_hooks)
+            ok = False
+
+    if not os.path.exists(shadow_config):
+        sys.stderr.write("Codex shadow home missing file: %s\n" % shadow_config)
+        ok = False
+    elif _same_file_or_equal_bytes(shadow_config, primary_config_path):
+        pass
+    else:
+        try:
+            with open(shadow_config, "r", encoding="utf-8") as fh:
+                s_toml = fh.read()
+            s_state = parse_toml_hooks_state(s_toml)
+            matches_primary = all(
+                s_state.get(k, {}).get("trusted_hash") == v
+                for k, v in primary_desired_hashes.items()
+            )
+            matches_shadow_own = (
+                shadow_own_hashes is not None
+                and all(
+                    s_state.get(k, {}).get("trusted_hash") == v
+                    for k, v in shadow_own_hashes.items()
+                )
+            )
+            if not (matches_primary or matches_shadow_own):
+                sys.stderr.write("Codex shadow home stale file: %s\n" % shadow_config)
+                ok = False
+        except Exception:
+            sys.stderr.write("Codex shadow home stale file: %s\n" % shadow_config)
+            ok = False
+
+    if ok:
+        sys.stdout.write("Codex shadow home: verified in sync (%s)\n" % shadow_dir)
+    return ok
+
+
+def wire_codex(
+    target_home: str,
+    resolved_hook: str,
+    explicit_shadow_home: Optional[str],
+    env: Dict[str, str],
+) -> bool:
+    """Wire Codex home and perform the read-only shadow-home check. Returns True if shadow check passed."""
+    env_codex = env.get("CODEX_HOME", "").strip()
+    codex_home = _resolve_from_home(env_codex, target_home) if env_codex else os.path.join(target_home, ".codex")
+
+    if not os.path.isdir(codex_home):
+        sys.stdout.write("Codex: skipped (home directory absent: %s)\n" % codex_home)
+        if explicit_shadow_home is not None and not os.path.lexists(explicit_shadow_home):
+            sys.stdout.write("Codex shadow home: no shadow home exists (%s)\n" % explicit_shadow_home)
+        return True
+
+    canonical_codex_home = os.path.realpath(codex_home)
+    hooks_path = os.path.join(codex_home, "hooks.json")
+    canonical_hooks_path = os.path.join(canonical_codex_home, "hooks.json")
+    config_path = os.path.join(codex_home, "config.toml")
+
+    doc = load_json_object(hooks_path)
+    _, pre_fs_keys, pre_fs_hashes = _inspect_existing_codex_hooks(doc, canonical_hooks_path)
+
+    raw_hooks = doc.get("hooks")
+    if raw_hooks is None:
+        hooks_map: Dict[str, Any] = {}
+    elif isinstance(raw_hooks, dict):
+        hooks_map = dict(raw_hooks)
+    else:
+        raise ValueError("%s: 'hooks' must be a JSON object" % hooks_path)
+
+    cmd = "%s --harness codex" % resolved_hook
+    ups_handler = {"type": "command", "command": cmd}
+    pre_handler = {"type": "command", "command": cmd}
+
+    ups_gi, ups_hi = _upsert_hook_event_groups(
+        hooks_map,
+        "UserPromptSubmit",
+        target_handler=ups_handler,
+        desired_matcher=None,
+        matcher_ok_fn=lambda m: m is None or (isinstance(m, str) and m.strip() in ("", "*")),
+    )
+    pre_gi, pre_hi = _upsert_hook_event_groups(
+        hooks_map,
+        "PreToolUse",
+        target_handler=pre_handler,
+        desired_matcher=CODEX_SHELL_MATCHER,
+        matcher_ok_fn=lambda m: _matcher_matches_tool(m, "Bash"),
+    )
+    doc["hooks"] = hooks_map
+
+    surviving_unrelated_keys, _, _ = _inspect_existing_codex_hooks(doc, canonical_hooks_path)
+
+    ups_group_matcher_raw = hooks_map["UserPromptSubmit"][ups_gi].get("matcher")
+    ups_group_matcher = ups_group_matcher_raw if isinstance(ups_group_matcher_raw, str) else None
+    pre_group_matcher_raw = hooks_map["PreToolUse"][pre_gi].get("matcher")
+    pre_group_matcher = pre_group_matcher_raw if isinstance(pre_group_matcher_raw, str) else None
+
+    ups_key = compute_codex_hook_key(canonical_hooks_path, "UserPromptSubmit", ups_gi, ups_hi)
+    pre_key = compute_codex_hook_key(canonical_hooks_path, "PreToolUse", pre_gi, pre_hi)
+    ups_hash = compute_codex_hook_hash("UserPromptSubmit", ups_group_matcher, hooks_map["UserPromptSubmit"][ups_gi]["hooks"][ups_hi])
+    pre_hash = compute_codex_hook_hash("PreToolUse", pre_group_matcher, hooks_map["PreToolUse"][pre_gi]["hooks"][pre_hi])
+
+    desired_hashes = {
+        pre_key: pre_hash,
+        ups_key: ups_hash,
+    }
+    stale_keys = (set(pre_fs_keys) - set(desired_hashes.keys())) - surviving_unrelated_keys
+    stale_hashes = set(pre_fs_hashes) - set(desired_hashes.values())
+
+    hooks_changed = atomic_write_text(hooks_path, format_json(doc))
+
+    existing_toml = ""
+    if os.path.exists(config_path):
+        with open(config_path, "r", encoding="utf-8") as fh:
+            existing_toml = fh.read()
+    updated_toml = update_codex_config_toml(
+        existing_toml=existing_toml,
+        canonical_hooks_json_path=canonical_hooks_path,
+        desired_hashes=desired_hashes,
+        surviving_unrelated_keys=surviving_unrelated_keys,
+        stale_fullsend_keys=stale_keys,
+        stale_fullsend_hashes=stale_hashes,
+    )
+    toml_changed = atomic_write_text(config_path, updated_toml)
+
+    state_word = "updated" if (hooks_changed or toml_changed) else "already up to date"
+    sys.stdout.write(
+        "Codex: %s %s and %s (UserPromptSubmit + PreToolUse -> %s)\n"
+        % (state_word, hooks_path, config_path, cmd)
+    )
+
+    if explicit_shadow_home is not None:
+        shadow_candidates = [explicit_shadow_home]
+    else:
+        shadow_candidates = _discover_default_t3_codex_shadows(target_home, codex_home)
+
+    existing_shadows = [d for d in shadow_candidates if os.path.lexists(d)]
+    if not existing_shadows:
+        sys.stdout.write("Codex shadow home: no shadow home exists; check passed.\n")
+        return True
+
+    all_ok = True
+    for s_dir in existing_shadows:
+        if not _verify_codex_shadow_home(s_dir, hooks_path, config_path, cmd, desired_hashes):
+            all_ok = False
+    return all_ok
+
+
+def _antigravity_profile_eligible_by_discovery(profile_dir: str) -> bool:
+    cfg_dir = os.path.join(profile_dir, "config")
+    return os.path.exists(os.path.join(cfg_dir, "hooks.json")) or os.path.exists(
+        os.path.join(cfg_dir, "mcp_config.json")
+    )
+
+
+def _wire_single_antigravity_profile(profile_dir: str, resolved_hook: str) -> None:
+    hooks_path = os.path.join(profile_dir, "config", "hooks.json")
+    doc = load_json_object(hooks_path)
+    cmd = "%s --harness antigravity" % resolved_hook
+
+    # Remove any stray full-send handlers under other named hook entries or UserPromptSubmit
+    for hook_name in list(doc.keys()):
+        if hook_name == "full-send":
+            continue
+        spec = doc[hook_name]
+        if not isinstance(spec, dict):
+            continue
+        spec_copy = dict(spec)
+        for ev_key in list(spec_copy.keys()):
+            if ev_key == "enabled":
+                continue
+            _strip_fullsend_from_event_groups(spec_copy, ev_key)
+        non_meta_keys = [k for k in spec_copy.keys() if k != "enabled"]
+        if non_meta_keys or not any(k != "enabled" for k in spec.keys()):
+            doc[hook_name] = spec_copy
+        else:
+            doc.pop(hook_name, None)
+
+    raw_fs_spec = doc.get("full-send")
+    if raw_fs_spec is None:
+        fs_spec: Dict[str, Any] = {}
+    elif isinstance(raw_fs_spec, dict):
+        fs_spec = dict(raw_fs_spec)
+    else:
+        raise ValueError("%s: 'full-send' must be a JSON object" % hooks_path)
+
+    _strip_fullsend_from_event_groups(fs_spec, "UserPromptSubmit")
+    _upsert_hook_event_groups(
+        fs_spec,
+        "PreToolUse",
+        target_handler={"type": "command", "command": cmd},
+        desired_matcher=ANTIGRAVITY_SHELL_MATCHER,
+        matcher_ok_fn=lambda m: _matcher_matches_tool(m, "run_command"),
+    )
+    doc["full-send"] = fs_spec
+
+    changed = atomic_write_text(hooks_path, format_json(doc))
+    state_word = "updated" if changed else "already up to date"
+    sys.stdout.write("Antigravity: %s %s (PreToolUse -> %s)\n" % (state_word, hooks_path, cmd))
+
+
+def wire_antigravity(target_home: str, resolved_hook: str, explicit_profiles: Sequence[str]) -> None:
+    explicit_set: Set[str] = set()
+    ordered_explicit: List[str] = []
+    for p_dir in explicit_profiles:
+        norm_p = os.path.abspath(p_dir)
+        if norm_p not in explicit_set:
+            explicit_set.add(norm_p)
+            ordered_explicit.append(norm_p)
+
+    wired_any = False
+
+    # 1. Discovered standalone Antigravity profile: <home>/.gemini
+    standalone_dir = os.path.abspath(os.path.join(target_home, ".gemini"))
+    if standalone_dir not in explicit_set:
+        if os.path.isdir(standalone_dir):
+            if _antigravity_profile_eligible_by_discovery(standalone_dir):
+                _wire_single_antigravity_profile(standalone_dir, resolved_hook)
+                wired_any = True
+            else:
+                sys.stdout.write(
+                    "Antigravity: skipped discovered profile without config/hooks.json or config/mcp_config.json (%s)\n"
+                    % standalone_dir
+                )
+        else:
+            sys.stdout.write("Antigravity: standalone profile absent (%s); skipped\n" % standalone_dir)
+
+    # 2. Discovered T3-managed Antigravity profiles: <home>/.t3/userdata/providers/antigravity/*
+    t3_agy_root = os.path.abspath(os.path.join(target_home, ".t3", "userdata", "providers", "antigravity"))
+    if os.path.isdir(t3_agy_root):
+        try:
+            entries = sorted(os.listdir(t3_agy_root))
+        except OSError:
+            entries = []
+        for entry in entries:
+            cand_dir = os.path.abspath(os.path.join(t3_agy_root, entry))
+            if cand_dir in explicit_set or not os.path.isdir(cand_dir):
+                continue
+            if _antigravity_profile_eligible_by_discovery(cand_dir):
+                _wire_single_antigravity_profile(cand_dir, resolved_hook)
+                wired_any = True
+            else:
+                sys.stdout.write(
+                    "Antigravity: left helper/unconfigured profile untouched (%s)\n" % cand_dir
+                )
+    else:
+        sys.stdout.write("Antigravity: T3 profile directory absent (%s); skipped\n" % t3_agy_root)
+
+    # 3. Explicitly passed --antigravity-profile directories (always written when directory exists)
+    for exp_dir in ordered_explicit:
+        if not os.path.isdir(exp_dir):
+            sys.stdout.write("Antigravity: explicit profile absent (%s); skipped\n" % exp_dir)
+            continue
+        _wire_single_antigravity_profile(exp_dir, resolved_hook)
+        wired_any = True
+
+    if not wired_any and not ordered_explicit:
+        sys.stdout.write("Antigravity: no eligible agent profiles found\n")
+
+
+def main() -> None:
+    try:
+        opts = parse_cli(sys.argv, dict(os.environ))
+    except ValueError as err:
+        sys.stderr.write("fullsend-install-hooks: %s\n%s" % (err, _usage()))
+        sys.exit(2)
+
+    installer_real = os.path.realpath(sys.argv[0])
+    installer_dir = os.path.dirname(installer_real)
+    resolved_hook = os.path.realpath(os.path.join(installer_dir, "fullsend-hook"))
+    if not os.path.isfile(resolved_hook):
+        sys.stderr.write(
+            "fullsend-install-hooks: shared hook not found beside installer at %s\n" % resolved_hook
+        )
+        sys.exit(1)
+
+    wire_claude_and_grok(opts.target_home, resolved_hook)
+    sys.stdout.flush()
+    shadow_ok = wire_codex(opts.target_home, resolved_hook, opts.codex_shadow_home, dict(os.environ))
+    sys.stdout.flush()
+    sys.stderr.flush()
+    wire_antigravity(opts.target_home, resolved_hook, opts.antigravity_profiles)
+    sys.stdout.flush()
+
+    if not shadow_ok:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
+# <<< FULLSEND_INSTALL_HOOKS_PY <<<
+__FULLSEND_INSTALL_HOOKS_EOF__
