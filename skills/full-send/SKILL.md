@@ -199,6 +199,49 @@ When operating standalone (without `scripts/fullsend`)—or when completing a ru
 6. `gate record bugfix-test --test <path::name|name> [--base <branch>] -- <command...>` — optional: exempts an added bug-fix test from the feature test budget (`S` 1–3 rules: `1 journey + 1 test`; `M` 4–7: `1 + 2`; `L` 8+: `1 + 4`) by mechanically verifying that it **fails on base** (with only the test overlaid onto base production code) and **passes on head**. `gate check` fails when added journeys or non-bugfix tests exceed the budget.
 7. `gate record canary` — required on PRs touching `skills/full-send/driver/`, `skills/full-send/scripts/`, `skills/answer-key/`, or `skills/test-integrity/`. Runs the deterministic Tier 1 replay canary (`skills/full-send/scripts/replay-canary`: fixture repo + local bare remote + real `keytool.py`, `scan.py`, and `scripts/gate` + replayed model turns on recorded T3 capabilities, in both `standard` and `moving_base` variants) and requires both variants to reach `merge_recorded`.
 
+## Shared Enforcement Hook & Harness Installer (L5)
+
+`skills/full-send/scripts/fullsend-hook` is a single self-contained POSIX `/bin/sh` + Python 3 stdlib hook script shared across Claude Code, Grok, Codex, and Antigravity (`fullsend-hook --harness <claude|codex|antigravity>`, reading the harness JSON event payload on stdin). It acts as an early redirect to `scripts/fullsend start` rather than a global lock on normal work:
+
+- **What it blocks and where:** enforces **only in marked or tagged threads/sessions** (never blocking in unmarked threads). When enforced, `PreToolUse` blocks shell calls that invoke:
+  - `gh pr create` or `gh pr merge`
+  - `gh api` write calls (non-`GET`/`HEAD`/`OPTIONS` methods, mutation flags/fields, or GraphQL mutations) targeting `/pulls` (`repos/<owner>/<repo>/pulls`) or `/merge` (`repos/<owner>/<repo>/pulls/<n>/merge`)
+  - `git push` targeting the repository's default branch (including implicit current-branch pushes when `HEAD` is on the default branch, matching `:` / `+:`, `--all`, `--mirror`, and default-branch refspecs)
+- **State lookup inside T3 (`T3CODE_MANAGED=1`):**
+  - `UserPromptSubmit` is ignored when `T3CODE_MANAGED=1` (prompt marking is server-owned inside T3).
+  - State is read exclusively from `~/.t3/fullsend/<threadId>.json` (`{ "fullSend": boolean, "role": string|null, "runId": string|null, "status": string|null }`), checking `~/.t3/fullsend/<T3CODE_THREAD_ID>.json` first when `T3CODE_THREAD_ID` is set, then falling back to `~/.t3/fullsend/by-session/<nativeId>.json` using the hook payload's session/conversation ID.
+  - A thread is enforced when `fullSend` is `true` or `role` is a non-blank string. A **missing** file means **unmarked** (allow); an **unreadable or contract-invalid** file means **block** (fail closed).
+- **Session marking outside T3 (`T3CODE_MANAGED` unset / not `"1"`):**
+  - Sessions with a non-blank `FULLSEND_RUN_ID` environment variable are skipped (treated as unmarked) so driver-spawned child runs are not double-marked as standalone sessions.
+  - On `UserPromptSubmit` (Claude, Grok, Codex), a prompt containing `"full send"` as its own sentence or line writes an owner-only (`0600`) session mark under `<state dir>/hook-sessions/` (`0700` directories, where `<state dir>` is `$FULLSEND_STATE_DIR` if set, else `~/.local/state/tstack-fullsend`).
+  - A prompt containing `"cancel full send"` as its own sentence or line removes the session mark.
+  - An active mark also clears automatically when a standalone root driver run (`<state dir>/runs/*/journal.jsonl` without `originThreadId` or `splitParent`) created at or after the mark's `markedAt` timestamp records `run_completed`.
+- **Fail-closed rule:**
+  - Any internal error, malformed stdin/command syntax failure in an enforced thread/session, or unreadable/corrupt state or session-mark file fails closed (blocks). Unmarked threads/sessions never block.
+  - For `--harness antigravity` (where user `hooks.json` hooks fail open on non-zero exit codes), the hook always exits `0` and emits an explicit JSON decision on stdout (`{"decision":"deny","reason":"..."}` on policy blocks and fail-closed errors; `{"decision":"allow"}` when allowing). For `--harness claude` and `--harness codex`, blocks emit `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"..."}}`.
+
+### Installing and Updating Harness Hooks (`scripts/fullsend-install-hooks`)
+
+Run the standalone POSIX `/bin/sh` + Python 3 stdlib installer (safe with `PATH=/usr/bin:/bin`; requires no `bun`, `node`, or `jq`):
+
+```sh
+skills/full-send/scripts/fullsend-install-hooks \
+  [--home <dir>] \
+  [--codex-shadow-home <dir>] \
+  [--antigravity-profile <dir>]...
+```
+
+- **Flags:**
+  - `--home <dir>` — base home directory used to resolve every path read or written (defaults to `$HOME`; never reads or writes the real account home when pointed elsewhere).
+  - `--codex-shadow-home <dir>` — explicit path to the separate Codex home T3 Code runs Codex with, overriding default T3 discovery.
+  - `--antigravity-profile <dir>` (repeatable) — explicit Antigravity profile directory to wire in addition to discovered profiles; an existing directory passed explicitly is always written even if `config/` has neither `hooks.json` nor `mcp_config.json`.
+- **What it writes per harness (in place, atomic, idempotent):**
+  - Registers the resolved absolute path of `skills/full-send/scripts/fullsend-hook` beside the installer (`<resolved_hook> --harness <name>`) in place without copying or symlinking the script, while preserving every unrelated setting and existing hook:
+  - **Claude & Grok (`<home>/.claude/settings.json`):** creates the file if absent and writes one shared registration (`--harness claude`) with `UserPromptSubmit` and `PreToolUse` (`matcher: "Bash|run_terminal_command"`, `onFailure: "block"`). Grok uses this registration through its `~/.claude/settings.json` compatibility; nothing is written to `~/.grok` so the hook never fires twice.
+  - **Codex (`$CODEX_HOME` if set, else `<home>/.codex`):** skipped with a printed note if the target Codex home directory does not exist. Otherwise writes `UserPromptSubmit` and `PreToolUse` (`matcher: "Bash"`, `--harness codex`) into `<codex_home>/hooks.json` and writes the matching `[hooks.state."<canonical_codex_home>/hooks.json:<event>:<group>:<hook>"]` `trusted_hash = "sha256:..."` entries into `<codex_home>/config.toml` so Codex runs them without a trust prompt. It then performs a **read-only** check of the T3 Codex shadow home (`--codex-shadow-home <dir>`, or discovered at `<home>/.t3/userdata/providers/codex/<instanceId>/shadow` and from enabled `driver: "codex"` entries in `<home>/.t3/userdata/settings.json`): if no shadow home exists it reports that and succeeds; if one exists and carries the same registration and trust entries (via symlink or equal content) it passes; otherwise it finishes the rest of the wiring, prints which shadow-home file is missing or stale, and exits non-zero without modifying the T3-owned shadow home.
+  - **Antigravity (`<profile>/config/hooks.json`):** registers `PreToolUse` only (`matcher: "run_command"`, `--harness antigravity`) under `"full-send"` in `config/hooks.json`. Discovers the standalone profile at `<home>/.gemini` and T3-managed profiles at `<home>/.t3/userdata/providers/antigravity/<id>`, writing among discovered profiles **only** those whose `config/` already contains `hooks.json` or `mcp_config.json` so T3's text-generation helper profile (neither file) is left untouched; absent directories are skipped rather than created.
+- **Checkout moves:** because harness configs reference `<resolved_hook>` in place inside the checkout, **re-run `skills/full-send/scripts/fullsend-install-hooks` if the checkout moves**. Re-running updates existing full-send commands and Codex `trusted_hash` entries in place without adding duplicates.
+
 ## Time-Boxed Runs
 
 `owner decision 2026-12-06`
@@ -220,5 +263,5 @@ Then give the owner a short status: the stage, what is blocking, the pace decisi
 
 `owner decision 2026-12-03: isolation and anti-tamper deferred`
 
-- **Built and active today:** Local code-controlled driver (`scripts/fullsend`), headless T3 MCP client and stall detection, pre-MCP token-expiry refusal and warnings, separate local detached git checkouts (with remotes removed and temporary T3 projects) for checkers and `test-integrity/scan.py`, third-family arbiter, local `KeytoolGrader` (`keytool.py`), local `gh` login for issue and PR filing, `ShellGateRecorder` + `scripts/gate merge --method merge` (never `--admin`), automatic post-merge outer `correction-loop` detection and handoff (`REVERT` rulings and `>= 3` recurring same-category findings across runs), and 100% journal-built reports.
-- **Deferred (not yet built):** OS/container/process isolation and anti-tamper sandboxing, dedicated GitHub builder App, GitHub branch rulesets / `integration_id` pinning, and GitHub Actions CI referee grading workflow.
+- **Built and active today:** Local code-controlled driver (`scripts/fullsend`), headless T3 MCP client and stall detection, `fullsend_run_report` lifecycle and 10-minute heartbeat reporting to T3 (`L4(b)`), pre-MCP token-expiry refusal and warnings, separate local detached git checkouts (with remotes removed and temporary T3 projects) for checkers and `test-integrity/scan.py`, third-family arbiter, local `KeytoolGrader` (`keytool.py`), local `gh` login for issue and PR filing, `ShellGateRecorder` + unlocked `scripts/gate merge --method merge` and locked-repo `scripts/gate check --locked` + `fullsend-gate` GitHub App installation-token merge path (`L2`, never `--admin`), shared POSIX enforcement hook (`scripts/fullsend-hook`) and per-harness hook installer (`scripts/fullsend-install-hooks`) for Claude Code, Grok, Codex, and Antigravity (`L5`), automatic post-merge outer `correction-loop` detection and handoff (`REVERT` rulings and `>= 3` recurring same-category findings across runs), and 100% journal-built reports.
+- **Deferred / separate layers not yet built here:** Up-front `L3` repository ruleset/bypass lock check and `fullsend lock-repo`, the T3 server-side `L4` enforcement patch, the live throwaway-repo `L2`/`L3` canary, OS/container/process isolation and anti-tamper sandboxing, and GitHub Actions CI referee grading workflow.

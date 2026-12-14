@@ -1,0 +1,75 @@
+{
+  "established_from": "codex-cli 0.177.4 (codex_hooks::registry::list_hooks, codex_config::fingerprint::version_for_toml, and config/batchWrite output)",
+  "hooks_config_relpath": "hooks.json",
+  "trust_config_relpath": "config.toml",
+  "trust_table_path": [
+    "hooks",
+    "state"
+  ],
+  "trust_field": "trusted_hash",
+  "key_format": "<canonical_codex_home>/hooks.json:<event_snake>:<group_index>:<hook_index>",
+  "event_snake_names": {
+    "PreToolUse": "pre_tool_use",
+    "UserPromptSubmit": "user_prompt_submit"
+  },
+  "tool_events_with_matcher": [
+    "PreToolUse",
+    "PermissionRequest",
+    "PostToolUse"
+  ],
+  "handler_defaults": {
+    "async": false,
+    "timeout": 600,
+    "type": "command"
+  },
+  "optional_handler_fields": [
+    "statusMessage",
+    "onFailure",
+    "additionalContextLimit"
+  ],
+  "hash_prefix": "sha256:",
+  "vectors": [
+    {
+      "canonical_codex_home": "/sandbox/home/.codex",
+      "event": "PreToolUse",
+      "group_index": 0,
+      "hook_index": 0,
+      "matcher": "Write",
+      "handler": {
+        "type": "command",
+        "command": "/bin/true"
+      },
+      "expected_key": "/sandbox/home/.codex/hooks.json:pre_tool_use:0:0",
+      "expected_canonical_json": "{\"event_name\":\"pre_tool_use\",\"hooks\":[{\"async\":false,\"command\":\"/bin/true\",\"timeout\":600,\"type\":\"command\"}],\"matcher\":\"Write\"}",
+      "expected_trusted_hash": "sha256:e2ec943a579c19f2765f6b817cde6fe3f280db0262353ceabf1c2d073fa6ccf3"
+    },
+    {
+      "canonical_codex_home": "/sandbox/home/.codex",
+      "event": "PreToolUse",
+      "group_index": 1,
+      "hook_index": 0,
+      "matcher": "Bash",
+      "handler": {
+        "type": "command",
+        "command": "/opt/tstack/skills/full-send/scripts/fullsend-hook --harness codex"
+      },
+      "expected_key": "/sandbox/home/.codex/hooks.json:pre_tool_use:1:0",
+      "expected_canonical_json": "{\"event_name\":\"pre_tool_use\",\"hooks\":[{\"async\":false,\"command\":\"/opt/tstack/skills/full-send/scripts/fullsend-hook --harness codex\",\"timeout\":600,\"type\":\"command\"}],\"matcher\":\"Bash\"}",
+      "expected_trusted_hash": "sha256:f51815b1ff39ea0bdf877c5f8fe1a67d76547672e25a0c773af85f6c16f5d614"
+    },
+    {
+      "canonical_codex_home": "/sandbox/home/.codex",
+      "event": "UserPromptSubmit",
+      "group_index": 0,
+      "hook_index": 0,
+      "matcher": null,
+      "handler": {
+        "type": "command",
+        "command": "/opt/tstack/skills/full-send/scripts/fullsend-hook --harness codex"
+      },
+      "expected_key": "/sandbox/home/.codex/hooks.json:user_prompt_submit:0:0",
+      "expected_canonical_json": "{\"event_name\":\"user_prompt_submit\",\"hooks\":[{\"async\":false,\"command\":\"/opt/tstack/skills/full-send/scripts/fullsend-hook --harness codex\",\"timeout\":600,\"type\":\"command\"}]}",
+      "expected_trusted_hash": "sha256:2d9a83408743bbb08c2a07325758e6c269d95878fabe69dea53cbb428a650e25"
+    }
+  ]
+}
