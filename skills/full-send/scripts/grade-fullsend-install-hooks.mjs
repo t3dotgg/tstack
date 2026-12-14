@@ -1005,9 +1005,15 @@ function evaluateCase(layer, caseInput) {
             allFs.length === 2 &&
             upsFs.length === 1 &&
             preFs.length === 1 &&
-            upsFs[0].handler.command === expectedClaudeCmd &&
-            preFs[0].handler.command === expectedClaudeCmd &&
-            preFs[0].handler.onFailure === "block" &&
+            deepEqual(upsFs[0].handler, {
+              type: "command",
+              command: expectedClaudeCmd,
+            }) &&
+            deepEqual(preFs[0].handler, {
+              type: "command",
+              command: expectedClaudeCmd,
+              onFailure: "block",
+            }) &&
             matcherMatchesTool(preFs[0].group.matcher, "Bash") &&
             matcherMatchesTool(preFs[0].group.matcher, "run_terminal_command")
           ) {
@@ -1067,10 +1073,14 @@ function evaluateCase(layer, caseInput) {
             allFs.length === 2 &&
             upsFs.length === 1 &&
             preFs.length === 1 &&
-            upsFs[0].handler.type === "command" &&
-            upsFs[0].handler.command === expectedCodexCmd &&
-            preFs[0].handler.type === "command" &&
-            preFs[0].handler.command === expectedCodexCmd &&
+            deepEqual(upsFs[0].handler, {
+              type: "command",
+              command: expectedCodexCmd,
+            }) &&
+            deepEqual(preFs[0].handler, {
+              type: "command",
+              command: expectedCodexCmd,
+            }) &&
             matcherMatchesTool(preFs[0].group.matcher, "Bash") &&
             addedHooksKeys.length === 0 &&
             !extraHasFullsend
@@ -1248,7 +1258,10 @@ function evaluateCase(layer, caseInput) {
         agyPreFs.length === 1 &&
         agyUpsFs.length === 0 &&
         agyOtherFs.length === 0 &&
-        agyPreFs[0].handler.command === expectedAgyCmd &&
+        deepEqual(agyPreFs[0].handler, {
+          type: "command",
+          command: expectedAgyCmd,
+        }) &&
         matcherMatchesTool(agyPreFs[0].group.matcher, "run_command")
       ) {
         wiredIds.push(rec.id);
@@ -1360,14 +1373,28 @@ function extractRegisteredPreToolUseCommand(harness, claudeSettingsPath, targetC
       if (!existsSync(claudeSettingsPath)) return null;
       const doc = JSON.parse(readFileSync(claudeSettingsPath, "utf8"));
       const pre = collectFullsendHandlers(doc?.hooks).filter((x) => x.event === "PreToolUse");
-      return pre.length === 1 ? pre[0].handler.command : null;
+      if (
+        pre.length !== 1 ||
+        pre[0].handler.type !== "command" ||
+        typeof pre[0].handler.command !== "string"
+      ) {
+        return null;
+      }
+      return pre[0].handler.command;
     }
     if (harness === "codex") {
       const hp = join(targetCodexHome, "hooks.json");
       if (!existsSync(hp)) return null;
       const doc = JSON.parse(readFileSync(hp, "utf8"));
       const pre = collectFullsendHandlers(doc?.hooks).filter((x) => x.event === "PreToolUse");
-      return pre.length === 1 ? pre[0].handler.command : null;
+      if (
+        pre.length !== 1 ||
+        pre[0].handler.type !== "command" ||
+        typeof pre[0].handler.command !== "string"
+      ) {
+        return null;
+      }
+      return pre[0].handler.command;
     }
     if (harness === "antigravity") {
       for (const rec of profileRecords) {
@@ -1375,10 +1402,19 @@ function extractRegisteredPreToolUseCommand(harness, claudeSettingsPath, targetC
         if (!existsSync(hp)) continue;
         const doc = JSON.parse(readFileSync(hp, "utf8"));
         if (!isPlainObject(doc)) continue;
+        const profilePre = [];
         for (const spec of Object.values(doc)) {
           if (!isPlainObject(spec)) continue;
-          const pre = collectFullsendHandlers(spec).filter((x) => x.event === "PreToolUse");
-          if (pre.length === 1) return pre[0].handler.command;
+          profilePre.push(
+            ...collectFullsendHandlers(spec).filter((x) => x.event === "PreToolUse"),
+          );
+        }
+        if (
+          profilePre.length === 1 &&
+          profilePre[0].handler.type === "command" &&
+          typeof profilePre[0].handler.command === "string"
+        ) {
+          return profilePre[0].handler.command;
         }
       }
       return null;
