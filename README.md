@@ -16,7 +16,7 @@ not.
 | `file-pr` | "file a PR" | Files a short PR that leads with the problem, not an inventory of changes. |
 | `hill-climb` | "hill-climb this skill" | Tests a skill with fresh agents on a real task, scores each try against the best so far, and improves the skill; you approve any raise to the bar. |
 | `takeover` | "take over" | Finishes someone else's PR, branch, or agent thread, and keeps their credit. |
-| `babysit-pr` | "babysit" | Watches a PR through CI and review bots, and fixes the real findings. |
+| `babysit-pr` | "babysit" | Watches a PR through CI and review bots, fixes the real findings, merges it, and settles the thread. |
 | `modernize` | "modernize" | Rebases an old PR and decides if it should still exist. |
 | `leaving-pr-comments` | (automatic) | Formats comments that an agent posts on your behalf. |
 

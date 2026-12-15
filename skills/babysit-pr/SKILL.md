@@ -1,6 +1,6 @@
 ---
 name: babysit-pr
-description: Monitor a pull request through review and CI. Use when the user asks to monitor, watch, or babysit a PR.
+description: Monitor a pull request through review and CI, merge it when ready, and settle the thread. Use when the user asks to monitor, watch, or babysit a PR.
 ---
 
 # Babysit PR
@@ -17,7 +17,8 @@ both on the same PR. Every watcher on a GitHub account shares one rate limit.
 ### In T3 Code: `watch_pull_request`
 
 Handle the existing checks and comments first. Then call
-`watch_pull_request` and end your turn. T3 Code wakes you with a message when
+`watch_pull_request` (with `until: "merged"`, or `until: "checks"` if the user
+asked not to merge) and end your turn. T3 Code wakes you with a message when
 a check fails, the required checks pass, someone comments or reviews, or the
 branch conflicts.
 
@@ -26,10 +27,12 @@ branch conflicts.
   `watch_pull_request`. The parent owns the PR. Do not watch PRs you are not
   working on.
 - **A wake is news, not a merge decision.** Check the merge gate yourself.
-- **Unwatch when you hand off.** A watched thread stays in Working and out of
-  the user's inbox. When you stop (ready, blocked, or asking the user a question),
-  call `unwatch_pull_request` first. A merge or close ends the watch on its
-  own.
+- **Unwatch before handing back or finishing.** A watched thread stays in
+  Working and out of the user's inbox. When you stop before a merge (blocked,
+  asking the user a question, or handing back ready because the user asked not
+  to merge), call `unwatch_pull_request` first. After merging, call
+  `unwatch_pull_request` if the watch is still active (CLI merges do not end the
+  watch on their own).
 - **"Stopped watching, could not read it"** usually means GitHub's rate limit
   is used up. Run `gh api rate_limit --jq .resources.graphql` before you
   watch again. If `remaining` is near 0, wait for `reset` with one background
@@ -99,19 +102,36 @@ unneeded tests, guards for edge cases that do not matter, extra integration
 or compatibility, and small performance costs. Prefer the fix that deletes or
 narrows code.
 
-## Base branch and merging
+## Base branch, merging, and settling
 
 Keep an eye on changes to `main` and rebase when needed. `pr-wait` reports when
 new base commits touch this PR's files, and when the PR becomes BEHIND or DIRTY.
 `watch_pull_request` reports conflicts only, so check for BEHIND yourself
-before you call the PR ready.
+before you consider the PR ready.
 If an overlapping PR makes this one obsolete, stop monitoring, report it to the
 user, and ask before closing the PR unless closure was explicitly authorized.
 
-If nothing has changed, stay quiet rather than posting filler comments. Stop
-when `pr-wait` exits 0, or in T3 Code when the merge gate passes on the latest
-head. Merge only when the user explicitly requested it;
-otherwise report that the PR is ready. Right before a merge, run `git fetch` and
-check the PR again. Never merge when it is BEHIND or DIRTY, or when base commits
-that landed after the last green run touch this PR's files. Rebase, push, and
-wait for green again.
+If nothing has changed, stay quiet rather than posting filler comments. Once
+`pr-wait` exits 0—or in T3 Code once required checks pass, any gating review
+bots (Greptile or Macroscope) have reviewed the latest head, and all review
+threads are resolved—take the PR across the finish line unless the user
+explicitly asked not to merge (or `full-stop` is active):
+
+1. **Re-check against base right before merging.** Run `git fetch` and inspect
+   the live PR again. Never merge when it is `BEHIND`, `DIRTY`, `DRAFT`, or
+   missing a required human approval, or when base commits that landed after
+   the last green run touch this PR's files. If behind or conflicted, rebase,
+   push, and wait for green again. If only a required human approval is missing,
+   unwatch and report that without settling.
+2. **Merge the PR.** When the repository enforces a merge gate (such as
+   `full-send`'s `scripts/gate`), merge through it. Otherwise, in T3 Code use
+   `pull_request_merge` with `expectedHeadSha` from `pull_request_read` so the
+   merge refuses if the head moved; everywhere else use `gh pr merge` (never
+   `--admin`). Confirm the PR state is `MERGED`.
+3. **Settle the thread.** In T3 Code, once the PR is merged—and only when you
+   are the top-level owning thread, not a delegated child task—call
+   `unwatch_pull_request` if still watched, call `t3_thread_organize` with
+   `action: "settle"` (omitting `threadId` so this thread settles at turn end),
+   and post a brief summary with the PR link and merge commit. Never settle the
+   thread when stopping unmerged, blocked, or with an open question for the
+   user.
