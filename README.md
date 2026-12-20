@@ -67,8 +67,7 @@ checksum. Modified or unverifiable copies stay in place. Without Python,
 In a new Factory chat, try `/council`. In the standalone CLI, use `/skills`
 to check discovery.
 
-For `$` autocomplete and native session compression, **quit T3 Code** and
-run the following from a trusted checkout:
+For `$` autocomplete, **quit T3 Code** and run these commands from a trusted checkout:
 
 ```bash
 ./install.sh --droid-bridge
@@ -79,9 +78,9 @@ Restart T3 and open a Factory chat.
 
 - **Skills:** type `$cou` to find `$council`. `/council` and `/skill:council`
   also work. Use backticks for literal mentions.
-- **Compression:** in an idle chat, send `/compress` or `/compact` without
-  attachments. You can add instructions on the same line:
-  `/compress keep the test failures and next steps`.
+- **Slash commands:** the bridge keeps the commands Droid advertises over
+  ACP. It doesn't add `/compress` or `/compact`. Droid handles automatic
+  compression. For manual compression, use `/compress` in the standalone CLI.
 - **Disable:** quit T3, run `./install.sh --no-droid-bridge`, then restart T3.
 
 <details>
@@ -98,10 +97,6 @@ Only advertised lowercase skill names with a matching `SKILL.md` in
 aliases. Use standalone mentions. On discovery timeout, retry or type
 `/name`. Custom commands take precedence over same-named skills and may
 not appear in the picker.
-
-The bridge runs [native compression](https://docs.factory.com/droid-exec/stream-jsonrpc-reference#droidcompact_session)
-and tries to resume the saved session, even after an error or cancellation.
-Cancellation cannot undo a saved summary. If resume fails, reopen the thread.
 
 </details>
 
