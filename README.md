@@ -78,9 +78,9 @@ Restart T3 and open a Factory chat.
 
 - **Skills:** type `$cou` to find `$council`. `/council` and `/skill:council`
   also work. Use backticks for literal mentions.
-- **Slash commands:** skills and custom commands, including nested ones, go
-  straight to Droid. `/compress` (or `/compact`, optionally followed by
-  instructions), `/context`, `/mcp` and `/skills` run on the current chat.
+- **Slash commands:** the bridge forwards them to Droid. **Droid CLI**
+  suggestions are terminal shortcuts, not guaranteed ACP actions. Droid
+  1.38.0 treats `/compress` as chat text over ACP, not manual compression.
 - **Disable:** quit T3, run `./install.sh --no-droid-bridge`, then restart T3.
 
 <details>
@@ -100,13 +100,9 @@ aliases. Use standalone mentions. On discovery timeout, retry or type
 Native ACP entries win. The bridge also lists nested Markdown and shebang
 files in `.factory/commands` under your home, session directory and Git root.
 Discovery never runs scripts. Project commands override personal ones.
-
-Droid's ACP server treats its built-in session commands as chat text. The
-bridge runs `/compress`, `/compact`, `/context`, `/mcp` and `/skills` through
-`droid exec --input-format stream-jsonrpc` on the same saved session, so
-compression happens in place and the next turn uses the summary. Stop cancels
-it and keeps the original history. Terminal-only commands such as `/vim` are
-not listed.
+The remaining suggestions come from Droid 1.38.0's interactive menu, which
+may differ from your version. Only Droid itself can advertise `/compact`:
+T3 otherwise mistakes a normal reply for successful compression.
 
 </details>
 
