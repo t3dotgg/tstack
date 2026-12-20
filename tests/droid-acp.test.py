@@ -29,6 +29,43 @@ def prompt(session, *texts):
                    prompt=[{"type": "text", "text": t} for t in texts])
 
 
+# ACP mode echoes each request so tests can emit catalog notifications on
+# demand. Stream mode imitates Droid's JSON-RPC API for in-place actions.
+FAKE_DROID = """#!/usr/bin/env python3
+import json, os, sys, time
+if sys.argv[1:] == ["exec", "--output-format", "acp-daemon"]:
+    for line in sys.stdin:
+        print(line, end="", flush=True)
+    sys.exit()
+assert sys.argv[1:] == ["exec", "--input-format", "stream-jsonrpc", "--output-format", "stream-jsonrpc"]
+results = {
+    "droid.get_context_breakdown": {"usedTokens": 5000, "contextBudget": 20000, "categories": [
+        {"name": "Messages", "tokens": 4000}, {"name": "Skills", "tokens": 1000}, {"name": "Empty", "tokens": 0}]},
+    "droid.list_mcp_servers": {"servers": [{"name": "exa", "displayName": "Exa", "status": "connected"}]},
+    "droid.list_skills": {"skills": [{"name": "one", "location": "personal"},
+                                     {"name": "off", "location": "project", "enabled": False}]},
+}
+for line in sys.stdin:
+    request = json.loads(line)
+    method, params = request["method"], request["params"]
+    with open(os.path.join(os.environ["HOME"], "stream.log"), "a") as log:
+        log.write(json.dumps([method, params, os.getcwd()]) + "\\n")
+    reply = {"jsonrpc": "2.0", "type": "response", "id": request["id"]}
+    if method == "droid.load_session" and params["sessionId"] == "missing":
+        reply["error"] = {"code": -32004, "message": "Session not found"}
+    elif method == "droid.load_session":
+        reply["result"] = {"workingState": "streaming" if params["sessionId"] == "busy" else "idle"}
+    elif method == "droid.compact_session":
+        if params.get("customInstructions") == "slow":
+            time.sleep(30)
+        reply["result"] = {"newSessionId": "a", "removedCount": 3}
+    else:
+        reply["result"] = results[method]
+    print(json.dumps({"type": "notification", "method": "droid.session_notification"}), flush=True)
+    print(json.dumps(reply), flush=True)
+"""
+
+
 class BridgeTest(unittest.TestCase):
     def setUp(self):
         home = tempfile.TemporaryDirectory()
@@ -40,12 +77,7 @@ class BridgeTest(unittest.TestCase):
         self.install_skills(project / ".factory/skills", ["two"])
         droid = Path(home.name) / "droid"
         # Echo each request so the test can emit catalog notifications on demand.
-        droid.write_text("""#!/usr/bin/env python3
-import sys
-assert sys.argv[1:] == ["exec", "--output-format", "acp-daemon"]
-for line in sys.stdin:
-    print(line, end="", flush=True)
-""")
+        droid.write_text(FAKE_DROID)
         droid.chmod(0o755)
         self.proc = subprocess.Popen(
             [BRIDGE, "exec", "--output-format", "acp-daemon"],
@@ -99,32 +131,85 @@ for line in sys.stdin:
         self.assertEqual(len(result), len(items))
         return result
 
-    def test_cli_catalog_and_native_precedence(self):
+    def test_action_catalog_and_native_precedence(self):
         items = self.commands("a")
-        self.assertEqual(len(items), 55)
-        self.assertNotIn("compact", items)
-        for name in ("compress", "context", "model", "pin", "resume", "exit", "handoff"):
-            self.assertIn("CLI", items[name]["description"])
-        self.assertIn("/compact", items["compress"]["description"])
-        for name in items:
-            message = prompt("a", "/" + name + " keep next steps")
-            self.assertEqual(self.send(message), message)
-        items = self.commands("b", "compact", "Compress", "compress", "other")
+        self.assertEqual(sorted(items), ["compact", "compress", "context", "mcp", "skills"])
+        self.assertTrue(all(item["description"].startswith("Droid: ") for item in items.values()))
+        items = self.commands("b", "compact", "Compress", "other")
         self.assertEqual(items["compact"]["description"], "compact")
         self.assertEqual(items["compress"], {"name": "Compress", "description": "Compress"})
-        for text in ("/compress", "/compact keep next steps", "/other", "/unknown"):
+        self.assertEqual(sorted(items), ["compact", "compress", "context", "mcp", "other", "skills"])
+        for text in ("/compact", "/compress keep notes"):
             self.assertEqual(self.send(prompt("b", text)), prompt("b", text))
-        for text in ("why /compact", "`/compress`", "/compactly", "/path/to/file"):
-            self.assertEqual(self.send(prompt("a", text)), prompt("a", text))
+        self.write(prompt("b", "/context"))
+        self.assertIn("Context:", self.chat("b"))
+        self.assertEqual(self.receive(timeout=5)["result"], {"stopReason": "end_turn"})
 
-    def test_early_cli_command_and_wrapped_prompt(self):
-        for text in ("/compress", "/context", "/compact", "/unknown"):
-            self.assertEqual(self.send(prompt("a", text)), prompt("a", text))
-        self.send(catalog("a", "compact"))
+    def chat(self, session):
+        update = self.receive()["params"]
+        self.assertEqual(update["sessionId"], session)
+        return update["update"]["content"]["text"]
+
+    def stream_log(self):
+        log = self.project.parent / "stream.log"
+        lines = [json.loads(line) for line in log.read_text().splitlines()]
+        log.unlink()
+        return lines
+
+    def test_compress_runs_in_place(self):
+        self.write(prompt("a", "/compress"))
+        self.assertIn("Compressing", self.chat("a"))
+        self.assertIn("3 messages", self.chat("a"))
+        self.assertEqual(self.receive(timeout=5), {"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "end_turn"}})
+        self.assertEqual(self.stream_log(), [["droid.load_session", {"sessionId": "a"}, str(self.project.resolve())],
+                                             ["droid.compact_session", {}, str(self.project.resolve())]])
         wrapped = prompt("a", "<t3_code_instructions>rules</t3_code_instructions>\n"
-                         "<user_request>\n/compress keep the plan\n</user_request>",
+                         "<user_request>\n/compact keep the plan\n</user_request>",
                          "<runtime_info>ignore</runtime_info>")
-        self.assertEqual(self.send(wrapped), wrapped)
+        self.write(wrapped)
+        self.chat("a")
+        self.chat("a")
+        self.assertEqual(self.receive(timeout=5)["result"], {"stopReason": "end_turn"})
+        self.assertEqual(self.stream_log()[1][1], {"customInstructions": "keep the plan"})
+        self.assertEqual(self.send(prompt("a", "next")), prompt("a", "next"))
+
+    def test_read_only_actions(self):
+        expected = {
+            "/context": "Context: 5,000 of 20,000 tokens (25%)\n- Messages: 4,000\n- Skills: 1,000",
+            " /mcp ": "MCP servers:\n- Exa: connected",
+            "/skills": "Skills:\n- one (personal)",
+        }
+        for text, reply in expected.items():
+            self.write(prompt("a", text))
+            self.assertEqual(self.chat("a"), reply)
+            self.assertEqual(self.receive(timeout=5)["result"], {"stopReason": "end_turn"})
+
+    def test_action_errors(self):
+        for session, reason in (("missing", "Session not found"), ("busy", "current Droid turn")):
+            self.write(prompt(session, "/context"))
+            error = self.receive(timeout=5)["error"]["message"]
+            self.assertIn("/context failed", error)
+            self.assertIn(reason, error)
+
+    def test_cancel_stops_action(self):
+        self.write(prompt("a", "/compress slow"))
+        self.chat("a")
+        self.assertIn("still running /compress", self.send(prompt("a", "hello"))["error"]["message"])
+        cancel = {"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "a"}}
+        self.write(cancel)
+        self.assertEqual(self.receive(), {"jsonrpc": "2.0", "id": 1, "result": {"stopReason": "cancelled"}})
+        self.assertEqual(self.receive(), cancel)
+        self.assertEqual(self.send(prompt("a", "next")), prompt("a", "next"))
+        self.assertFalse(select.select([self.proc.stdout], [], [], 1)[0])
+
+    def test_other_slash_text_reaches_droid(self):
+        for text in ("/context extra", "/skills one", "why /compact", "`/compress`", "/compactly",
+                     "/path/to/file", "/unknown", "/review args"):
+            self.assertEqual(self.send(prompt("a", text)), prompt("a", text))
+        self.assertEqual(self.send(prompt("a", "/compress", "/context")), prompt("a", "/compress", "/context"))
+        attached = prompt("a", "/compact")
+        attached["params"]["prompt"].append({"type": "image", "mimeType": "image/png", "data": "AA=="})
+        self.assertEqual(self.send(attached), attached)
 
     def test_custom_commands(self):
         personal = self.personal.parent / "commands"
@@ -146,9 +231,8 @@ for line in sys.stdin:
         self.assertIn("Project", items["code-review"]["description"])
         self.assertIn("a_b-c", items)
         self.assertEqual(items["other"]["description"], "other")
-        self.assertNotIn("compact", items)
-        self.assertIn("Project", items["context"]["description"])
-        self.assertEqual(self.send(prompt("a", "/context")), prompt("a", "/context"))
+        self.assertIn("Droid: ", items["compact"]["description"])
+        self.assertIn("Droid: ", items["context"]["description"])
         self.assertTrue({"ignore", "pipe", "link", "$code-review"}.isdisjoint(items))
         self.assertEqual(self.send(prompt("a", "/code-review args")), prompt("a", "/code-review args"))
         (root / "Code Review.MD").unlink()
