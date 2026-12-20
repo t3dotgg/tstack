@@ -18,16 +18,16 @@ Honor an explicit OpenAI model or effort override. If the user asks to match the
 thread's OpenAI model, use its `inheritedModel`. Never select a different
 version or a latest-model alias unless asked.
 
-For OpenAI models, follow [openai-droid](../openai-droid/SKILL.md).
+Before selecting providers, follow [model-routing](../model-routing/SKILL.md).
 
-In T3 Code, start a fresh `delegate_task` (`role: "review"`, `mode: "async"`)
-with a new `clientRequestId` per round — never `t3_thread_send`,
+In T3 Code, start a fresh `delegate_task` (`role: "review"`, `mode: "wait"`)
+with a new `clientRequestId` per attempt — never `t3_thread_send`,
 `create_threads`, or `t3_thread_launch`. Use one read-only reviewer at a time.
 It must not start subagents. Do not edit scoped files during review.
 
-On a timeout, error, or missing reply, cancel any active reviewer and confirm
-it stopped. Retry once per round. If the retry fails, stop and report the
-blocker. A failed review never counts as approval.
+Follow the shared failure rules. Retry only transient failures once per
+round, after confirming the prior attempt stopped. If the retry fails,
+stop and report the blocker. A failed review never counts as approval.
 
 ## Budget
 

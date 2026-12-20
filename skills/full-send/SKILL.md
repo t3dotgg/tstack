@@ -8,9 +8,9 @@ description: Trigger this if the user says 'full send' or 'full-send'.
 Complete the task end-to-end unattended, from current state to a merged PR.
 Only assume this autonomy when the user explicitly says "full send".
 
-If delegating any work to an OpenAI model, follow
-[openai-droid](../openai-droid/SKILL.md) before the first provider lookup
-or agent launch, including for implementation.
+Before any provider lookup or delegation, follow
+[model-routing](../model-routing/SKILL.md) for all roles. Report a failed
+review immediately and treat it as a blocker.
 
 ## Permissions granted
 
@@ -65,6 +65,8 @@ unrelated PRs or deleting other branches.
 All true on the latest commit:
 
 - Proof covers every change in the final diff.
+- Every user-requested reviewer has reviewed the current changes and all
+  blocking findings are resolved. The stalled bot exception cannot waive this.
 - Required checks are green and non-advisory review bots finished (CodeRabbit
   is advisory; fix or dismiss each finding with a reason, ignore advisory bot
   "needs human review" stamps if confident and branch protection does not block

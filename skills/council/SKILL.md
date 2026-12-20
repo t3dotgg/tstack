@@ -18,7 +18,7 @@ effort):
 - For the other two members, default to the latest flagship model from each
   provider (for example, Claude Opus and Gemini's flagship model).
 
-For OpenAI models, follow [openai-droid](../openai-droid/SKILL.md).
+Before selecting providers, follow [model-routing](../model-routing/SKILL.md).
 
 In T3 Code, start a fresh `delegate_task` for each reviewer each round.
 Elsewhere, use native subagents. If you cannot reach three providers or a
@@ -37,9 +37,9 @@ permanent tests on narrow fixes or UI polish when proof is provided.
 
 - Verify each delegate's findings against the code as results arrive, but do
   not edit files until all delegates finish the round.
-- A timeout, error, or missing reply from a blocking delegate is not approval:
-  cancel it, confirm it stopped, and retry once; if it still fails, report the
-  blocker instead of substituting.
+- Follow the shared failure rules. Retry only transient failures once after
+  confirming the prior attempt stopped. Report a failed retry as a blocker.
+  Never count a missing result as approval.
 - Fix real bugs and run fresh rounds until every delegate hits `N/10` (or is
   satisfied, or only nits remain). Default cap: 3 rounds unless the user asks
   for more. If a disagreement persists or the cap is reached, summarize both

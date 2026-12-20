@@ -1,0 +1,4 @@
+interface:
+  display_name: "Model Routing"
+  short_description: "Choose the T3 Code provider for each delegated model"
+  default_prompt: "Use $model-routing to select providers for the requested delegates."

@@ -107,7 +107,7 @@ expect "--check fails before provider is added" rc_is 1
 expect "--check reports the missing provider" out_has "MISSING: acpRegistry_factory-droid"
 run "$h" "$h/bin:$BASE_PATH"
 expect "install with T3 Code exits 0" rc_is 0
-expect "Factory receives routing skill with T3 Code" test -f "$h/.factory/skills/openai-droid/SKILL.md"
+expect "Factory receives routing skill with T3 Code" test -f "$h/.factory/skills/model-routing/SKILL.md"
 expect "provider is added and enabled" t3_query "$h" \
   'd["providerInstances"]["acpRegistry_factory-droid"]["enabled"] is True and d["providerInstances"]["acpRegistry_factory-droid"]["config"]["agentId"] == "factory-droid"'
 expect "existing settings are preserved" t3_query "$h" \

@@ -19,7 +19,7 @@ back to native tools otherwise.
 | `modernize` | "modernize" | Rebases an old PR and assesses whether it should be modernized, reworked, or closed. |
 | `catch-up` | "catch up" | Gets you back into an old thread: drops and cleans up obsolete work, or modernizes it and summarizes where it stands. |
 | `leaving-pr-comments` | (automatic) | Formats agent-authored GitHub PR and issue comments posted on your behalf. |
-| `openai-droid` | (automatic) | Prefers Factory Droid ACP for OpenAI delegation in T3 Code. |
+| `model-routing` | (automatic) | Selects a T3 Code provider for each delegated model and reports routing failures. |
 
 Some skills call others. Install the ones they need too:
 
@@ -30,7 +30,7 @@ Some skills call others. Install the ones they need too:
 - [sol-loop](skills/sol-loop/SKILL.md#reviewer) and [council](skills/council/SKILL.md)
   specify the same default OpenAI model.
 - `full-send`, `full-stop`, `sol-loop`, and `council` use
-  [openai-droid](skills/openai-droid/SKILL.md) for all OpenAI delegation,
+  [model-routing](skills/model-routing/SKILL.md) for all delegation,
   including implementation, research, and review.
 - `takeover` uses `modernize`, `file-pr`, `babysit-pr`, and `leaving-pr-comments`.
 - `file-pr`, `babysit-pr`, `modernize`, and `catch-up` use `leaving-pr-comments`.
@@ -90,11 +90,25 @@ directory. The chat uses T3 Code's orchestration tools for delegation when
 available. In the standalone Droid CLI, use `/skills` to check discovery.
 Multi-model workflows require access to the selected models in that session.
 
-In T3 Code, the skills prefer Factory Droid ACP (`custom:chatgpt/<slug>`)
-even when the parent runs on Codex. The harness can require native delegation.
-Skills report any fallback and keep the selected model. To require Droid for
-a task, say “Use Factory Droid ACP for all Astra delegates. If unavailable,
-stop and tell me.” This leaves the parent provider unchanged.
+## Delegating models in T3 Code
+
+The parent chat keeps its provider. You can ask for “4 Neon as the reviewer”
+in a Factory chat and `full-send` will request Gemini through Antigravity.
+The [routing skill](skills/model-routing/SKILL.md) sets these defaults.
+
+| Model | Preferred provider |
+|---|---|
+| Gemini, including Neon | Antigravity |
+| Claude, including Opus and Fable | Claude Agent |
+| OpenAI, including Astra and Sol | Factory Droid ACP through `custom:chatgpt/<slug>` |
+
+Explicit provider choices take precedence. Factory built-in models require
+an explicit request. The harness can restrict delegation. Skills report any
+fallback and keep the selected model.
+
+A quota or access error blocks the affected work. The agent reports the
+model, provider, and error and asks before switching routes. A requested
+review must complete before merge or handoff as ready.
 
 ## Make them yours
 
@@ -109,11 +123,11 @@ next upstream merge is mechanical.
 
 | Skill | What differs from tstack |
 |---|---|
-| `openai-droid` | dstack only. Prefers the ChatGPT route through Factory ACP and keeps other providers visible for mixed-model workflows. |
-| `sol-loop` | Pins the OpenAI reviewer at `medium` effort, routes via `openai-droid`, adds a `sol-loop` trigger alias, starts a fresh `delegate_task` per round, retries a failed review once, stops on scope drift, and records verified effort. |
-| `council` | Shares the default OpenAI reviewer with `sol-loop`, routes via `openai-droid`, uses neutral briefs and read-only delegates, retries once on timeout, and caps reviews at three rounds by default. |
-| `full-send` | Adds a `full-send` trigger alias, uses `openai-droid`, bundles Dependabot updates, handles post-merge cleanup, and checks for stalled Codex reviews after 10 minutes. |
-| `full-stop` | Adds a `full-stop` trigger alias, uses `openai-droid`, leaves bundled Dependabot PRs open, and applies the stalled Codex review rule. |
+| `model-routing` | dstack only. Sets provider preferences by model family and handles failed reviews. |
+| `sol-loop` | Pins the OpenAI reviewer at `medium` effort, routes via `model-routing`, adds a `sol-loop` trigger alias, starts a fresh `delegate_task` per round, retries a transient failure once, stops on scope drift, and records verified effort. |
+| `council` | Shares the default OpenAI reviewer with `sol-loop`, routes via `model-routing`, uses neutral briefs and read-only delegates, retries a transient failure once, and caps reviews at three rounds by default. |
+| `full-send` | Adds a `full-send` trigger alias, uses `model-routing`, bundles Dependabot updates, handles post-merge cleanup, and checks for stalled Codex reviews after 10 minutes. |
+| `full-stop` | Adds a `full-stop` trigger alias, uses `model-routing`, leaves bundled Dependabot PRs open, and applies the stalled Codex review rule. |
 | `babysit-pr` | Delegated children never watch; non-polling wait on rate limits; still-open threads from earlier commits are addressed; screenshots for UI findings. `pr-wait` records its baseline and saves state more safely. |
 | `catch-up` | Unwatches the PR before the summary; explicit `--force-with-lease=<branch>:<observed-sha>`; "teammate or maintainer". |
 | `modernize` | Explicit `--force-with-lease=<branch>:<observed-sha>`; never mutate an active dirty branch. |
@@ -128,7 +142,7 @@ Also dstack only: `install.sh`, `tests/`, the CI workflow, and the
 
 ```bash
 tests/install.test.sh          # runs install.sh against throwaway HOME directories
-python3 tests/skills.test.py   # checks the default model, routing links, and shared PR rules
+python3 tests/skills.test.py   # checks default models, provider routes, skill links, and PR rules
 ```
 
 CI runs both tests, `shellcheck`, a frontmatter check, and a `pr-wait` startup

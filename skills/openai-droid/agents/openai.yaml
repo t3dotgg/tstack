@@ -1,4 +1,0 @@
-interface:
-  display_name: "OpenAI via Droid"
-  short_description: "Prefer Factory Droid ACP for OpenAI delegation in T3 Code"
-  default_prompt: "Use $openai-droid to delegate the selected OpenAI model in T3 Code."

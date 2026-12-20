@@ -8,9 +8,9 @@ description: Trigger this if the user says 'full stop' or 'full-stop', even as a
 Complete the task end-to-end until the PR is ready for the user to merge. Never
 merge it.
 
-If delegating any work to an OpenAI model, follow
-[openai-droid](../openai-droid/SKILL.md) before the first provider lookup
-or agent launch, including for implementation.
+Before any provider lookup or delegation, follow
+[model-routing](../model-routing/SKILL.md) for all roles. Report a failed
+review immediately and treat it as a blocker.
 
 ## Permissions and guardrails
 
@@ -46,7 +46,9 @@ or agent launch, including for implementation.
 5. **Stop at the gate:** Fetch the target branch and confirm on live GitHub
    that the PR is open, up to date with the base branch, mergeable, not
    draft/`WIP:`, auto-merge is off, required checks are green, and review
-   bots/human requests are resolved. If Codex stalls, follow the
+   bots/human requests are resolved. Confirm every user-requested reviewer
+   reviewed the current changes and all blocking findings are resolved.
+   The stalled bot exception cannot waive this. If Codex stalls, follow the
    [Stalled Codex review](../full-send/SKILL.md#stalled-codex-review) rule
    to decide whether to hand off. If someone else already merged
    it, report that instead. Stop watching (`unwatch_pull_request` in T3 Code)
