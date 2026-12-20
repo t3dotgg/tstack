@@ -13,10 +13,10 @@ different providers at `high` reasoning effort unless the user asks for another
 effort):
 
 - If the user names council members, use those.
-- Otherwise use GPT Sol 6.1 (`gpt-6.1-sol`) for the OpenAI member and the
-  latest flagship model from each of the other two providers (for example,
-  Claude Opus and Gemini's flagship model). Never pick Sol 6.2 or a latest-Sol
-  alias unless asked.
+- The default OpenAI model is `gpt-6.1-sol`. Never select a different version
+  or a latest-model alias unless asked.
+- For the other two members, default to the latest flagship model from each
+  provider (for example, Claude Opus and Gemini's flagship model).
 
 Route the OpenAI member using [openai-droid](../openai-droid/SKILL.md) (Factory
 Droid `custom:chatgpt/<slug>` primary, read-only; normal T3 Code / harness
@@ -64,7 +64,7 @@ Rounds: 2
 | Delegate | Round 1 | Round 2 |
 | --- | --- | --- |
 | Claude Opus | 7/10 | 9/10 |
-| GPT Sol 6.1 | 8/10 | 10/10 |
+| <OpenAI model used> | 8/10 | 10/10 |
 | Gemini | 7/10 | 9/10 |
 ```
 

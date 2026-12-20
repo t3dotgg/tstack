@@ -13,9 +13,10 @@ immediately.
 
 ## Reviewer
 
-Use GPT Sol 6.1 (`gpt-6.1-sol`) at `medium` reasoning effort unless the user
-names another OpenAI model/effort or asks to match the thread's OpenAI
-`inheritedModel`. Never pick Sol 6.2 or a latest-Sol alias unless asked.
+The default OpenAI model is `gpt-6.1-sol` at `medium` reasoning effort.
+Honor an explicit OpenAI model or effort override. If the user asks to match the
+thread's OpenAI model, use its `inheritedModel`. Never select a different
+version or a latest-model alias unless asked.
 
 Route the OpenAI reviewer using [openai-droid](../openai-droid/SKILL.md)
 (Factory Droid `custom:chatgpt/<slug>` primary, read-only; normal T3 Code /
@@ -85,11 +86,11 @@ code changed after the last review.
 
 Send a fresh review task (or a new `droid exec` run / saved native subagent
 outside T3 Code) with the original brief, what you fixed or disputed (with
-evidence), and the diff since the last round. Ask the reviewer to check only open findings and changed code,
-and mark each old ID as `resolved` or `still open: <reason>`. If a follow-up
-round raises brand-new objections on untouched code outside open IDs and the
-changed lines, treat them as scope drift (decline as out of scope / follow-up)
-rather than extending the loop.
+evidence), and the diff since the last round. Ask the reviewer to check only
+open findings and changed code, and mark each old ID as `resolved` or
+`still open: <reason>`. If a follow-up round raises brand-new objections on
+untouched code outside open IDs and the changed lines, treat them as scope
+drift (decline as out of scope / follow-up) rather than extending the loop.
 
 ## 5. Finish
 

@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint shell scripts
+        run: shellcheck install.sh tests/install.test.sh
+      - name: Check pr-wait parses and starts
+        run: python3 skills/babysit-pr/scripts/pr-wait --help >/dev/null
+      - name: Check skill frontmatter
+        run: |
+          for f in skills/*/SKILL.md; do
+            name="$(basename "$(dirname "$f")")"
+            head -n 1 "$f" | grep -qx -- '---' || { echo "$f: missing frontmatter"; exit 1; }
+            grep -qx "name: $name" "$f" || { echo "$f: name does not match its folder"; exit 1; }
+            grep -q '^description:' "$f" || { echo "$f: missing description"; exit 1; }
+          done
+      - name: Check review defaults and shared PR rules
+        run: python3 tests/skills.test.py
+      - name: Test install.sh
+        run: tests/install.test.sh

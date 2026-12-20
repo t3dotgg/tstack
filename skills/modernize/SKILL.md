@@ -1,7 +1,7 @@
 ---
 name: modernize
 description: >-
-  For getting old PRs up to date. Use when asked to rebase a PR or
+  For getting old prs up to date. Use when asked to rebase a pr or
   "modernize".
 ---
 

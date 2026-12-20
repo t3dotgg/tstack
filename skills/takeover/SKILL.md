@@ -9,13 +9,9 @@ Take responsibility for finishing the original goal while preserving the
 original contributors' credit. Do not defend an implementation just because
 another agent already built it.
 
-## Inspect
-
 Read the source PR, branch, or thread, including review findings and the user's
 later corrections. Resolve the handoff to the actual code and current head,
 and account for uncommitted work. Treat the handoff as context, not proof.
-
-## Branch and credit
 
 For a replacement PR, import the original commits onto a new branch and add
 your fixes separately. Honor an explicitly requested in-place or stacked
@@ -28,19 +24,15 @@ If the work will be squashed, preserve human author/co-author credit in the
 merge commit too, using verified identities rather than guessed emails. Model
 attribution is not a substitute for contributor credit.
 
-## Rework and verify
-
 Use `modernize` to update the continuation against its intended base and
 current architecture. Rework what is necessary to finish the same goal, not
 unrelated features. Simplify the implementation without dropping intended
-behavior or surfaces. Recheck the source PR too — it may have improved while
+behavior or surfaces. Recheck the source PR too: it may have improved while
 you were working.
 
 Independently verify the original failure and realistic workflows, following
 repository guidance and permissions. Green mocked tests do not prove the user
 experience works. State what remains unverified.
-
-## Ship and report
 
 When the requested finish includes a PR, use `file-pr` to file or update it,
 then `babysit-pr` rather than stopping at creation. Use `leaving-pr-comments`

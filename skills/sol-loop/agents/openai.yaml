@@ -1,4 +1,4 @@
 interface:
   display_name: "Sol Loop"
-  short_description: "Review a change with GPT Sol 6.1 in a bounded loop"
-  default_prompt: "Use $sol-loop to review these changes with GPT Sol 6.1 until both agents agree."
+  short_description: "Review a change with a second model in a bounded loop"
+  default_prompt: "Use $sol-loop to review these changes until both agents agree or reach the round limit."

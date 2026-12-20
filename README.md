@@ -11,8 +11,8 @@ back to native tools otherwise.
 |---|---|---|
 | `full-send` | "full send" | Takes a change to a merged PR unattended: proves it, opens the PR, babysits it, and merges it. |
 | `full-stop` | "full stop" | Takes a change to a merge-ready PR without merging it, and marks it WIP on user pushback. |
-| `council` | "council" | Gets review from three models across three providers (routing OpenAI GPT Sol 6.1 via Factory Droid) in a bounded loop. |
-| `sol-loop` | "sol loop" | Reviews a change with GPT Sol 6.1 via Factory Droid in a bounded loop until both agents agree. |
+| `council` | "council" | Gets independent reviews from three models across three providers in a bounded loop. |
+| `sol-loop` | "sol loop" | Reviews a change with a second OpenAI model until both agents agree or reach the round limit. |
 | `file-pr` | "file a PR" | Files a concise PR that leads with the problem and verification proof, not an implementation inventory. |
 | `takeover` | "take over" | Finishes someone else's PR, branch, or agent thread while preserving contributor credit. |
 | `babysit-pr` | "babysit" | Watches a PR through CI and review bots and fixes real findings. |
@@ -24,8 +24,11 @@ back to native tools otherwise.
 Some skills call others. Install the ones they need too:
 
 - `full-send` uses `babysit-pr` (and `sol-loop` if Codex review stalls).
-- `full-stop` uses `babysit-pr` (and `full-send`'s Dependabot and stalled Codex rules).
-- `sol-loop` and `council` use `openai-droid`.
+- `full-stop` uses `babysit-pr` and shares only the [Dependabot selection](skills/full-send/SKILL.md#dependabot-updates)
+  and [stalled Codex review](skills/full-send/SKILL.md#stalled-codex-review)
+  rules with `full-send`. It never merges or performs post-merge cleanup.
+- [sol-loop](skills/sol-loop/SKILL.md#reviewer) and [council](skills/council/SKILL.md)
+  specify the same default OpenAI model and use `openai-droid` for routing.
 - `takeover` uses `modernize`, `file-pr`, `babysit-pr`, and `leaving-pr-comments`.
 - `file-pr`, `babysit-pr`, `modernize`, and `catch-up` use `leaving-pr-comments`.
 
@@ -34,10 +37,21 @@ Some skills call others. Install the ones they need too:
 ```bash
 git clone git@github.com:ddv1982/dstack.git
 cd dstack
-./install.sh               # syncs all skills + configures Factory Droid ACP in T3 Code
-./install.sh --check       # verifies installed skills and Factory Droid ACP config
-./install.sh --skip-droid  # syncs skills only (skips Factory Droid ACP setup)
+./install.sh               # checks Factory Droid, configures T3 Code, syncs all skills
+./install.sh --check       # verifies installed skills and Factory Droid setup
+./install.sh --skip-droid  # syncs skills only, without Factory Droid
 ```
+
+`./install.sh` checks Factory Droid and configures its ACP provider if T3 Code
+settings exist. Restart T3 Code if the provider changed. Missing prerequisites
+or invalid T3 settings stop the install before any skills are copied or removed.
+
+The installer replaces active skills with the copies in this repo. It records
+a checksum per skill in each harness's `.dstack-manifest`. When a skill is
+removed or renamed here, the next install deletes only unchanged copies.
+It warns and leaves modified or unverifiable copies in place for manual review,
+then stops tracking them. This includes retired skills from older manifests
+that recorded only names. Use `--check` to preview drift without making changes.
 
 Or copy manually:
 
@@ -50,17 +64,53 @@ cp -R skills/* ~/.gemini/config/skills/   # Gemini / Antigravity
 ## Requirements
 
 - An authenticated [GitHub CLI](https://cli.github.com) (`gh`).
-- `python3` for `babysit-pr`'s `pr-wait` script.
-- `council` and `sol-loop` prefer Factory Droid for OpenAI review models
-  (`custom:chatgpt/*` via `acpRegistry_factory-droid` in T3 Code, or
+- `python3` for Factory Droid setup, automatic pruning, and `babysit-pr`'s
+  `pr-wait` script. Without Python, `--skip-droid` still copies skills.
+- The [Factory Droid](https://factory.ai) CLI (`droid`) with your
+  ChatGPT/Codex subscription connected, unless you install with
+  `--skip-droid`. `council` and `sol-loop` route OpenAI review models through
+  it (`custom:chatgpt/*` via `acpRegistry_factory-droid` in T3 Code, or
   `droid exec` elsewhere) and fall back to normal T3 Code / harness resolution
   if Droid is unavailable.
+- T3 Code is optional.
 
 ## Make them yours
 
 Edit these skills here and re-run `./install.sh` so every harness stays in
 sync. Put machine- or project-specific preferences in your `CLAUDE.md` or
 `AGENTS.md`.
+
+## Deviations from tstack
+
+Everything not listed here matches upstream. Keep this list current so the
+next upstream merge is mechanical.
+
+| Skill | What differs from tstack |
+|---|---|
+| `openai-droid` | dstack only. |
+| `sol-loop` | Pins the OpenAI reviewer at `medium` effort, routes via `openai-droid`, adds a `sol-loop` trigger alias, starts a fresh `delegate_task` per round, stops on scope drift, and records verified effort. |
+| `council` | Shares the default OpenAI reviewer with `sol-loop`, routes via `openai-droid`, uses neutral briefs and read-only delegates, retries once on timeout, and caps reviews at three rounds by default. |
+| `full-send` | `full-send` trigger alias; Dependabot bundling and post-merge cleanup; 10-minute stalled Codex review rule. |
+| `full-stop` | `full-stop` trigger alias; leaves bundled Dependabot PRs open; applies the stalled Codex review rule. |
+| `babysit-pr` | Delegated children never watch; non-polling wait on rate limits; still-open threads from earlier commits are addressed; screenshots for UI findings. `pr-wait` records its baseline and saves state more safely. |
+| `catch-up` | Unwatches the PR before the summary; explicit `--force-with-lease=<branch>:<observed-sha>`; "teammate or maintainer". |
+| `modernize` | Explicit `--force-with-lease=<branch>:<observed-sha>`; never mutate an active dirty branch. |
+| `file-pr` | PR-body section order when combining skills; drafts allowed when explicitly asked. |
+| `leaving-pr-comments` | Covers issues; verified login via `gh api user`; check raw Markdown. |
+| `takeover` | None. |
+
+Also dstack only: `install.sh`, `tests/`, the CI workflow, and the
+`agents/openai.yaml` files that upstream does not ship.
+
+## Development
+
+```bash
+tests/install.test.sh          # runs install.sh against throwaway HOME directories
+python3 tests/skills.test.py   # checks the default model and shared PR rules
+```
+
+CI runs both tests, `shellcheck`, a frontmatter check, and a `pr-wait` startup
+check on pushes to `main` and on pull requests.
 
 ## License
 

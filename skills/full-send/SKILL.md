@@ -17,7 +17,7 @@ Only assume this autonomy when the user explicitly says "full send".
   overrides ask-first test rules, not repo rules on *how* to test or what
   permanent CI tests to keep.
 - Close superseded Dependabot PRs and delete their head branches after their
-  included updates have merged to the default branch (see *Dependabot updates*).
+  included updates have merged to the default branch (see *Post-merge cleanup*).
 
 ## Steps
 
@@ -48,6 +48,8 @@ repository. Include their updates in the working PR when compatible with the
 task and feasible to validate; preserve attribution and test the combined
 changes. Keep incompatible or unverified updates separate and report why.
 
+## Post-merge cleanup
+
 After the working PR merges, verify each included update is present on the
 default branch, then close its superseded Dependabot PR and delete its head
 branch. Never close or delete an update that was not included, or a branch
@@ -74,7 +76,8 @@ least 10 minutes on the current head without a result, treat it as stalled. You
 may pass this check without asking when:
 
 - the rest of the merge gate passes,
-- an independent `sol-loop` review (Sol 6.1) approves the current behavior diff,
+- an independent [sol-loop](../sol-loop/SKILL.md) review approves the current
+  behavior diff,
 - all available bot findings and review threads have been addressed, and
 - all other non-advisory review bots have finished.
 

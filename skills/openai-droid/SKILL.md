@@ -13,8 +13,7 @@ harness resolution as fallback.
 
 - Take the requested OpenAI model (or the parent thread's OpenAI
   `inheritedModel` from `orchestrator_capabilities` when matching the current
-  thread). Strip any `openai/` or `custom:chatgpt/` prefix to get `<slug>`
-  (for example, `gpt-6.1-sol`).
+  thread). Strip any `openai/` or `custom:chatgpt/` prefix to get `<slug>`.
 - Map to `custom:chatgpt/<slug>` for Factory Droid. **Never** use bare `<slug>`
   on Factory Droid (that can bill Factory credits instead of your ChatGPT/Codex
   subscription).
@@ -27,10 +26,9 @@ harness resolution as fallback.
   - Confirm the Factory Droid provider instance (`acpRegistry_factory-droid`,
     `canRunChildTask: true`) via `orchestrator_capabilities`.
   - Factory Droid's default short list hides `custom:chatgpt/*` models inside
-    `omittedModels`. Pass `search: "<slug>"` on `orchestrator_capabilities`
-    when looking up a single OpenAI model (as in `sol-loop`), or pass
-    `target.model: "custom:chatgpt/<slug>"` directly once Factory Droid is
-    confirmed enabled (as in `council`, or verify with `search: "<slug>"`).
+    `omittedModels`, so always look the model up with `search: "<slug>"` on
+    `orchestrator_capabilities` — a missing entry in the unsearched list does
+    not mean the model is unavailable.
   - Set `target.providerInstanceId` to Factory Droid, `target.model` to
     `"custom:chatgpt/<slug>"`, and `target.options`:
     - `reasoning_effort`: requested effort (`low` | `medium` | `high` | `xhigh` | `max`)
@@ -39,7 +37,8 @@ harness resolution as fallback.
 - **Outside T3 Code:**
   - Run `droid exec -m "custom:chatgpt/<slug>" -r <effort> --cwd "<repo>"`.
   - Keep the default read-only mode (no `--auto` flag) for reviews. Pass the
-    prompt inline or via `-f /tmp/<file>` — **never** write a prompt/brief file
+    prompt inline or via `-f <file>` using a fresh `mktemp` file per run (so
+    parallel reviews never share one) — **never** write a prompt/brief file
     inside the repo working tree.
 
 ## 3. Fallback

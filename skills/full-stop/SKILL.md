@@ -18,15 +18,16 @@ merge it.
   auto-merge and remove the PR from any merge queue before starting and before
   each push (report any changes, or report a blocker if you cannot prevent
   automatic merging).
-- If you include compatible Dependabot updates (per `full-send`), leave the
-  superseded Dependabot PRs open and their head branches intact (since this PR
-  is not merged yet) and list them in the handoff for post-merge cleanup.
+- Only the two rules linked below apply from `full-send`. They grant no
+  permission to merge or perform post-merge cleanup. Leave bundled Dependabot
+  PRs open, keep their branches intact, and list them in the handoff.
 
 ## Steps
 
 1. **Finish the change:** Create a branch if on the default branch. Make the
-   smallest change that solves the goal. Check open Dependabot PRs for
-   compatible updates to bundle.
+   smallest change that solves the goal. Follow the
+   [Dependabot updates](../full-send/SKILL.md#dependabot-updates) rule to
+   select and verify compatible updates.
 2. **Prove it:** Verify every change directly (repro before/after, repo checks,
    or running the app for UI/runtime work). Delete temporary repro tests unless
    they clear the repo's testing bar.
@@ -41,8 +42,9 @@ merge it.
 5. **Stop at the gate:** Fetch the target branch and confirm on live GitHub
    that the PR is open, up to date with the base branch, mergeable, not
    draft/`WIP:`, auto-merge is off, required checks are green, and review
-   bots/human requests are resolved (applying `full-send`'s *Stalled Codex
-   review* rule if Codex stalls ≥10 minutes). If someone else already merged
+   bots/human requests are resolved. If Codex stalls, follow the
+   [Stalled Codex review](../full-send/SKILL.md#stalled-codex-review) rule
+   to decide whether to hand off. If someone else already merged
    it, report that instead. Stop watching (`unwatch_pull_request` in T3 Code)
    and hand off.
 
