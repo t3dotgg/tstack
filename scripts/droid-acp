@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Expose Droid skills and slash command suggestions to T3 Code over ACP."""
+"""Expose Droid skills and slash commands to T3 Code over ACP."""
 
 from functools import lru_cache
 import json
@@ -16,65 +16,17 @@ import time
 
 
 DISCOVERY_TIMEOUT = 5
-# Interactive commands and aliases absent from Droid 1.38.0's ACP catalog.
-# These are suggestions, not a declaration that ACP can run terminal actions.
-CLI_1_38_0 = {
-    "account": "Open account settings",
-    "agent-effectiveness-report": "Report on agent usage",
-    "archive": "Archive this session",
-    "automations": "Manage automations",
-    "billing": "Open billing settings",
-    "btw": "Ask a side question",
-    "bug": "Report a bug",
-    "cd": "Alias for /cwd",
-    "clear": "Clear conversation context",
-    "commands": "Manage custom commands",
-    "compress": "Alias for /compact in the terminal",
-    "connectors": "Manage connectors",
-    "context": "Inspect context usage",
-    "copy": "Copy messages or session ID",
-    "create-skill": "Create a skill from this session",
-    "cwd": "Change working directory",
-    "diagnostics": "Check configuration",
-    "droids": "Manage custom Droids",
-    "exit": "Alias for /quit",
-    "fast": "Toggle fast mode",
-    "favorite": "Pin this session",
-    "fork": "Fork this session",
-    "handoff": "Hand off the conversation",
-    "help": "List commands",
-    "hooks": "Manage hooks",
-    "ide": "Configure IDE integrations",
-    "install-slack-app": "Connect Slack",
-    "language": "Change the interface language",
-    "limits": "Manage usage limits",
-    "login": "Sign in",
-    "logout": "Sign out",
-    "mcp": "Manage MCP servers",
-    "model": "Change model",
-    "new": "Start a new session",
-    "pin": "Alias for /favorite",
-    "plugins": "Manage plugins",
-    "quit": "Exit Droid",
-    "readiness-fix": "Fix readiness findings",
-    "readiness-report": "Generate a readiness report",
-    "rename": "Rename this session",
-    "resume": "Alias for /sessions",
-    "rewind-conversation": "Undo recent changes",
-    "sessions": "List or resume sessions",
-    "settings": "Configure Droid",
-    "setup-incident-response": "Set up incident response",
-    "share": "Share this session",
-    "side": "Open a side conversation",
-    "skills": "Manage skills",
-    "stats": "Show usage statistics",
-    "status": "Show current configuration",
-    "statusline": "Configure the status line",
-    "terminal-setup": "Configure terminal shortcuts",
-    "themes": "Choose a theme",
-    "tree": "Browse session forks",
-    "vim": "Toggle Vim mode",
+# Droid built-ins that its ACP server treats as chat text. The bridge runs them
+# on the same saved session through Droid's stream JSON-RPC API.
+ACTIONS = {
+    "compress": "Compress this conversation",
+    "compact": "Compress this conversation",
+    "context": "Show context usage",
+    "mcp": "List MCP servers",
+    "skills": "List skills",
 }
+ACTION = re.compile(r"\s*/(compress|compact|context|mcp|skills)(?:\s+(\S[\s\S]*?))?\s*")
+STREAM = ("exec", "--input-format", "stream-jsonrpc", "--output-format", "stream-jsonrpc")
 
 
 def command_dirs(cwd):
@@ -191,15 +143,62 @@ def encode(message):
     return json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n"
 
 
+def action(blocks):
+    """Return (name, argument) when the user's whole message is a bridge action."""
+    texts = [b["text"][slice(*user_span(b["text"]))] for b in blocks]
+    texts = [t for t in texts if t.strip()]
+    match = ACTION.fullmatch(texts[0]) if len(texts) == 1 else None
+    if not match or (match[2] and match[1] not in ("compress", "compact")):
+        return None
+    return match[1], match[2]
+
+
+def run_action(proc, session, name, argument):
+    """Run one Droid built-in on a saved session and return its chat reply."""
+    def call(method, **params):
+        proc.stdin.write(encode({"jsonrpc": "2.0", "factoryApiVersion": "1.0.0", "type": "request",
+                                 "id": method, "method": method, "params": params}))
+        proc.stdin.flush()
+        for line in proc.stdout:
+            reply = json.loads(line)
+            if reply.get("id") == method:
+                if "error" in reply:
+                    raise RuntimeError(reply["error"].get("message") or "Droid reported an error.")
+                return reply.get("result") or {}
+        raise RuntimeError("Droid exited before replying.")
+
+    if call("droid.load_session", sessionId=session).get("workingState") != "idle":
+        raise RuntimeError("Wait for the current Droid turn to finish.")
+    if name in ("compress", "compact"):
+        result = call("droid.compact_session", **({"customInstructions": argument} if argument else {}))
+        return f"Compressed the conversation ({result.get('removedCount', 0)} messages summarized)."
+    if name == "context":
+        result = call("droid.get_context_breakdown")
+        used, budget = result.get("usedTokens", 0), result.get("contextBudget") or 1
+        lines = [f"Context: {used:,} of {budget:,} tokens ({used / budget:.0%})"]
+        lines += [f"- {c['name']}: {c['tokens']:,}" for c in result.get("categories", []) if c.get("tokens")]
+        return "\n".join(lines)
+    if name == "mcp":
+        servers = call("droid.list_mcp_servers").get("servers", [])
+        lines = [f"- {s.get('displayName') or s['name']}: {s.get('status', 'unknown')}" for s in servers]
+        return "MCP servers:\n" + "\n".join(lines) if lines else "No MCP servers configured."
+    skills = [s for s in call("droid.list_skills").get("skills", []) if s.get("enabled", True)]
+    lines = [f"- {s['name']} ({s.get('location', 'unknown')})" for s in skills]
+    return "Skills:\n" + "\n".join(lines) if lines else "No skills installed."
+
+
 class Bridge:
-    def __init__(self, client, droid):
+    def __init__(self, client, droid, events, executable):
         self.client = client
         self.droid = droid
+        self.events = events
+        self.executable = executable
         self.catalogs = {}
         self.pending = {}
         self.opening = {}
         self.early = {}
         self.directories = {}
+        self.actions = {}
         self.cwd = Path.cwd()
 
     def is_skill(self, session, name):
@@ -221,12 +220,10 @@ class Bridge:
         cwd = self.directories.get(session, self.cwd)
         custom = {name: f"{scope} Droid command"
                   for root, scope in command_dirs(cwd) for name in command_names(root)}
-        # A non-native /compact would let T3 report a successful compression.
-        custom.pop("compact", None)
-        for name in sorted(custom.keys() - native.keys()):
+        for name in sorted(ACTIONS.keys() - native.keys()):
+            commands.append({"name": name, "description": "Droid: " + ACTIONS[name]})
+        for name in sorted(custom.keys() - native.keys() - ACTIONS.keys()):
             commands.append({"name": name, "description": custom[name]})
-        for name in sorted(CLI_1_38_0.keys() - native.keys() - custom.keys()):
-            commands.append({"name": name, "description": "Droid CLI: " + CLI_1_38_0[name]})
         self.catalogs[session] = aliases
         self.client(encode(message))
         waiting = self.pending.pop(session, None)
@@ -251,8 +248,65 @@ class Bridge:
             self.fail(message, "Droid command discovery timed out. Please retry.")
         return None
 
+    def start_action(self, session, message, name, argument):
+        if session in self.actions:
+            return self.fail(message, f"Droid is still running /{self.actions[session][1]}.")
+        try:
+            proc = subprocess.Popen([self.executable, *STREAM], cwd=self.directories.get(session, self.cwd),
+                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            return self.fail(message, f"Could not start Droid: {exc}")
+        self.actions[session] = (message, name, proc)
+        if name in ("compress", "compact"):
+            self.say(session, "Compressing the conversation. This can take a few minutes…\n\n")
+
+        def work():
+            try:
+                outcome = run_action(proc, session, name, argument), None
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as exc:
+                outcome = None, str(exc) or "Droid could not run the command."
+            finally:
+                try:
+                    proc.stdin.close()
+                    proc.wait(timeout=5)  # Let Droid finish saving the session.
+                except (OSError, subprocess.TimeoutExpired):
+                    proc.kill()
+                    proc.wait()
+            self.events.put(("action", (session, proc, *outcome)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish_action(self, session, proc, text, error):
+        job = self.actions.get(session)
+        if not job or job[2] is not proc:
+            return  # Cancelled; T3 already has its reply.
+        del self.actions[session]
+        if error:
+            return self.fail(job[0], f"/{job[1]} failed: {error}")
+        self.say(session, text)
+        self.reply(job[0], result={"stopReason": "end_turn"})
+
+    def stop_actions(self, session=None, reply=True):
+        for key in [session] if session else list(self.actions):
+            job = self.actions.pop(key, None)
+            if job:
+                job[2].kill()
+                if reply:
+                    self.reply(job[0], result={"stopReason": "cancelled"})
+
+    def say(self, session, text):
+        self.client(encode({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": session,
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}},
+        }}))
+
     def prompt(self, session, message, original=None):
         blocks = [b for b in message["params"]["prompt"] if b["type"] == "text"]
+        found = action(blocks)
+        if found:
+            return self.start_action(session, message, *found)
+        if session in self.actions:
+            return self.fail(message, f"Droid is still running /{self.actions[session][1]}.")
         names = self.catalogs.get(session)
         if names is None:
             is_local = lru_cache()(lambda name: self.is_skill(session, name))
@@ -322,6 +376,7 @@ class Bridge:
             waiting = self.pending.pop(session, None)
             if waiting:
                 self.reply(waiting[1], result={"stopReason": "cancelled"})
+            self.stop_actions(session)
         output(line)
 
 
@@ -347,7 +402,7 @@ def main():
 
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
-        bridge = Bridge(writer(sys.stdout.buffer), writer(proc.stdin))
+        bridge = Bridge(writer(sys.stdout.buffer), writer(proc.stdin), events, droid)
         for source, from_droid in ((os.fdopen(os.dup(0), "rb"), False), (proc.stdout, True)):
             threading.Thread(target=read, args=(source, from_droid), daemon=True).start()
         try:
@@ -356,15 +411,20 @@ def main():
                     from_droid, line = events.get(timeout=bridge.expire())
                 except queue.Empty:
                     continue
-                if line is not None:
+                if from_droid == "action":
+                    bridge.finish_action(*line)
+                elif line is not None:
                     bridge.forward(line, from_droid)
                 elif from_droid:
                     break
                 else:
                     bridge.pending.clear()
+                    bridge.stop_actions(reply=False)
                     proc.stdin.close()
         except BrokenPipeError:
             proc.terminate()
+        finally:
+            bridge.stop_actions(reply=False)
         return proc.wait()
 
 
