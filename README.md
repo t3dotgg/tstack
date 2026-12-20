@@ -19,7 +19,7 @@ back to native tools otherwise.
 | `modernize` | "modernize" | Rebases an old PR and assesses whether it should be modernized, reworked, or closed. |
 | `catch-up` | "catch up" | Gets you back into an old thread: drops and cleans up obsolete work, or modernizes it and summarizes where it stands. |
 | `leaving-pr-comments` | (automatic) | Formats agent-authored GitHub PR and issue comments posted on your behalf. |
-| `openai-droid` | (automatic) | Routes OpenAI (`gpt-*`) model calls through Factory Droid (`custom:chatgpt/*`), with normal T3 Code / harness fallback. |
+| `openai-droid` | (automatic) | Prefers Factory Droid ACP for OpenAI delegation in T3 Code. |
 
 Some skills call others. Install the ones they need too:
 
@@ -66,13 +66,12 @@ cp -R skills/* ~/.gemini/config/skills/   # Gemini / Antigravity
 - An authenticated [GitHub CLI](https://cli.github.com) (`gh`).
 - `python3` for Factory Droid setup, automatic pruning, and `babysit-pr`'s
   `pr-wait` script. Without Python, `--skip-droid` still copies skills.
-- The [Factory Droid](https://factory.ai) CLI (`droid`) with your
-  ChatGPT/Codex subscription connected, unless you install with
-  `--skip-droid`. `council` and `sol-loop` route OpenAI review models through
-  it (`custom:chatgpt/*` via `acpRegistry_factory-droid` in T3 Code, or
-  `droid exec` elsewhere) and fall back to normal T3 Code / harness resolution
-  if Droid is unavailable.
-- T3 Code is optional.
+- The default install requires the [Factory Droid](https://factory.ai) CLI
+  with your ChatGPT/Codex subscription connected. Use `--skip-droid` to skip
+  that check and ACP setup.
+- T3 Code is optional. In T3 Code, OpenAI delegates prefer Factory Droid ACP
+  (`custom:chatgpt/<slug>`) and fall back to normal delegation for the same
+  model when permitted. Outside T3 Code, skills use native subagents.
 
 ## Make them yours
 
@@ -88,7 +87,7 @@ next upstream merge is mechanical.
 | Skill | What differs from tstack |
 |---|---|
 | `openai-droid` | dstack only. |
-| `sol-loop` | Pins the OpenAI reviewer at `medium` effort, routes via `openai-droid`, adds a `sol-loop` trigger alias, starts a fresh `delegate_task` per round, stops on scope drift, and records verified effort. |
+| `sol-loop` | Pins the OpenAI reviewer at `medium` effort, routes via `openai-droid`, adds a `sol-loop` trigger alias, starts a fresh `delegate_task` per round, retries a failed review once, stops on scope drift, and records verified effort. |
 | `council` | Shares the default OpenAI reviewer with `sol-loop`, routes via `openai-droid`, uses neutral briefs and read-only delegates, retries once on timeout, and caps reviews at three rounds by default. |
 | `full-send` | `full-send` trigger alias; Dependabot bundling and post-merge cleanup; 10-minute stalled Codex review rule. |
 | `full-stop` | `full-stop` trigger alias; leaves bundled Dependabot PRs open; applies the stalled Codex review rule. |
@@ -106,7 +105,7 @@ Also dstack only: `install.sh`, `tests/`, the CI workflow, and the
 
 ```bash
 tests/install.test.sh          # runs install.sh against throwaway HOME directories
-python3 tests/skills.test.py   # checks the default model and shared PR rules
+python3 tests/skills.test.py   # checks the default model, routing links, and shared PR rules
 ```
 
 CI runs both tests, `shellcheck`, a frontmatter check, and a `pr-wait` startup

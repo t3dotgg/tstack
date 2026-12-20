@@ -18,14 +18,11 @@ effort):
 - For the other two members, default to the latest flagship model from each
   provider (for example, Claude Opus and Gemini's flagship model).
 
-Route the OpenAI member using [openai-droid](../openai-droid/SKILL.md) (Factory
-Droid `custom:chatgpt/<slug>` primary, read-only; normal T3 Code / harness
-resolution as fallback). In T3 Code, resolve models with
-`orchestrator_capabilities` and launch each round with a fresh `delegate_task`
-(never `t3_thread_send`); elsewhere, use the harness's subagent tools for the
-other providers. If you cannot reach three providers or any selected/named
-member is unavailable, report the blocker instead of substituting another
-model.
+For OpenAI models, follow [openai-droid](../openai-droid/SKILL.md).
+
+In T3 Code, start a fresh `delegate_task` for each reviewer each round.
+Elsewhere, use native subagents. If you cannot reach three providers or a
+selected member is unavailable, report the blocker without substituting models.
 
 Brief each delegate neutrally — state the goal, diff, and checks without
 priming them with your own conclusions or asking them to confirm your approach.

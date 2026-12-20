@@ -49,7 +49,7 @@ check_droid_prereqs() {
 
   if ! command -v droid >/dev/null 2>&1; then
     if [[ -x "$HOME/.local/bin/droid" ]]; then
-      echo "NOTE: Found $HOME/.local/bin/droid, but it is not on PATH (add ~/.local/bin to PATH for CLI use outside T3 Code)." >&2
+      echo "NOTE: Found $HOME/.local/bin/droid, but it is not on PATH." >&2
     else
       missing+=("Factory Droid CLI ('droid') is not installed or not on PATH.
     Install it with:
@@ -94,8 +94,7 @@ PY
   fi
 }
 
-# Adds or verifies the Factory Droid ACP provider in T3 Code. T3 Code itself is
-# optional: without it the skills use `droid exec` directly.
+# Add or verify Factory Droid ACP when T3 Code is configured.
 configure_t3_droid() {
   if [[ -e "$T3_SETTINGS" && ! -f "$T3_SETTINGS" ]]; then
     echo "ERROR: Expected a settings file at $T3_SETTINGS." >&2
@@ -103,7 +102,7 @@ configure_t3_droid() {
   fi
   if [[ ! -f "$T3_SETTINGS" ]]; then
     echo "NOTE: T3 Code settings not found at $T3_SETTINGS; skipping its Factory Droid ACP provider." >&2
-    echo "      Skills will call 'droid exec' directly. Re-run ./install.sh after launching T3 Code once." >&2
+    echo "      Outside T3 Code, skills use native delegation. Re-run ./install.sh after launching T3 Code once." >&2
     return 0
   fi
 

@@ -22,6 +22,12 @@ council = default_model("council")
 if sol != council:
     raise SystemExit(f"Default OpenAI models disagree: sol-loop uses {sol}, council uses {council}")
 
+if not (skills / "openai-droid" / "SKILL.md").is_file():
+    raise SystemExit("Missing shared routing skill: openai-droid/SKILL.md")
+for name in ("sol-loop", "council"):
+    if "](../openai-droid/SKILL.md)" not in read_skill(name):
+        raise SystemExit(f"{name}: missing link to openai-droid/SKILL.md")
+
 stop = read_skill("full-stop")
 send = read_skill("full-send")
 for heading in ("Dependabot updates", "Stalled Codex review"):
@@ -31,4 +37,4 @@ for heading in ("Dependabot updates", "Stalled Codex review"):
     ):
         raise SystemExit(f"Missing full-stop link or full-send heading for {heading}")
 
-print(f"Review defaults agree on {sol}. Both full-stop references resolve.")
+print(f"Review defaults agree on {sol}. Routing and full-stop references resolve.")

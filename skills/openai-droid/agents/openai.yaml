@@ -1,4 +1,4 @@
 interface:
   display_name: "OpenAI via Droid"
-  short_description: "Route OpenAI models through Factory Droid with normal fallback"
-  default_prompt: "Use $openai-droid whenever invoking an OpenAI model via Factory Droid."
+  short_description: "Prefer Factory Droid ACP for OpenAI delegation in T3 Code"
+  default_prompt: "Use $openai-droid to delegate the selected OpenAI model in T3 Code."

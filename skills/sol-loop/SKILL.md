@@ -18,15 +18,16 @@ Honor an explicit OpenAI model or effort override. If the user asks to match the
 thread's OpenAI model, use its `inheritedModel`. Never select a different
 version or a latest-model alias unless asked.
 
-Route the OpenAI reviewer using [openai-droid](../openai-droid/SKILL.md)
-(Factory Droid `custom:chatgpt/<slug>` primary, read-only; normal T3 Code /
-harness resolution as fallback).
+For OpenAI models, follow [openai-droid](../openai-droid/SKILL.md).
 
 In T3 Code, start a fresh `delegate_task` (`role: "review"`, `mode: "async"`)
 with a new `clientRequestId` per round — never `t3_thread_send`,
-`create_threads`, or `t3_thread_launch`. One reviewer at a time; it must not
-start subagents. Do not edit scoped files while review runs. A timeout, error,
-or missing reply is not approval — cancel, confirm it stopped, and restart.
+`create_threads`, or `t3_thread_launch`. Use one read-only reviewer at a time.
+It must not start subagents. Do not edit scoped files during review.
+
+On a timeout, error, or missing reply, cancel any active reviewer and confirm
+it stopped. Retry once per round. If the retry fails, stop and report the
+blocker. A failed review never counts as approval.
 
 ## Budget
 
@@ -84,9 +85,9 @@ from review changes, stop immediately and check with the user before doing more.
 Run another round only if a blocker or `should` is still open, or if behavior
 code changed after the last review.
 
-Send a fresh review task (or a new `droid exec` run / saved native subagent
-outside T3 Code) with the original brief, what you fixed or disputed (with
-evidence), and the diff since the last round. Ask the reviewer to check only
+Send a fresh review task (or follow up with the saved native subagent outside
+T3 Code) with the original brief, what you fixed or disputed (with evidence),
+and the diff since the last round. Ask the reviewer to check only
 open findings and changed code, and mark each old ID as `resolved` or
 `still open: <reason>`. If a follow-up round raises brand-new objections on
 untouched code outside open IDs and the changed lines, treat them as scope
