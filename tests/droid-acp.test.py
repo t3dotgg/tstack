@@ -101,27 +101,30 @@ for line in sys.stdin:
 
     def test_cli_catalog_and_native_precedence(self):
         items = self.commands("a")
-        self.assertEqual(len(items), 56)
-        for name in ("compress", "compact", "context", "model", "pin", "resume", "exit", "handoff"):
-            self.assertIn("CLI only", items[name]["description"])
+        self.assertEqual(len(items), 55)
+        self.assertNotIn("compact", items)
+        for name in ("compress", "context", "model", "pin", "resume", "exit", "handoff"):
+            self.assertIn("CLI", items[name]["description"])
         self.assertIn("/compact", items["compress"]["description"])
+        for name in items:
+            message = prompt("a", "/" + name + " keep next steps")
+            self.assertEqual(self.send(message), message)
         items = self.commands("b", "compact", "Compress", "compress", "other")
+        self.assertEqual(items["compact"]["description"], "compact")
         self.assertEqual(items["compress"], {"name": "Compress", "description": "Compress"})
         for text in ("/compress", "/compact keep next steps", "/other", "/unknown"):
             self.assertEqual(self.send(prompt("b", text)), prompt("b", text))
-        for text in ("/compress", "/compact keep next steps", "/context"):
-            self.assertIn("Droid CLI", self.send(prompt("a", text))["error"]["message"])
         for text in ("why /compact", "`/compress`", "/compactly", "/path/to/file"):
             self.assertEqual(self.send(prompt("a", text)), prompt("a", text))
 
     def test_early_cli_command_and_wrapped_prompt(self):
-        self.write(prompt("a", "/compact"))
-        self.send_catalog_after_prompt("a", "compact")
-        self.assertEqual(self.receive(), prompt("a", "/compact"))
+        for text in ("/compress", "/context", "/compact", "/unknown"):
+            self.assertEqual(self.send(prompt("a", text)), prompt("a", text))
+        self.send(catalog("a", "compact"))
         wrapped = prompt("a", "<t3_code_instructions>rules</t3_code_instructions>\n"
                          "<user_request>\n/compress keep the plan\n</user_request>",
                          "<runtime_info>ignore</runtime_info>")
-        self.assertIn("Droid CLI", self.send(wrapped)["error"]["message"])
+        self.assertEqual(self.send(wrapped), wrapped)
 
     def test_custom_commands(self):
         personal = self.personal.parent / "commands"
@@ -143,7 +146,7 @@ for line in sys.stdin:
         self.assertIn("Project", items["code-review"]["description"])
         self.assertIn("a_b-c", items)
         self.assertEqual(items["other"]["description"], "other")
-        self.assertIn("CLI only", items["compact"]["description"])
+        self.assertNotIn("compact", items)
         self.assertIn("Project", items["context"]["description"])
         self.assertEqual(self.send(prompt("a", "/context")), prompt("a", "/context"))
         self.assertTrue({"ignore", "pipe", "link", "$code-review"}.isdisjoint(items))

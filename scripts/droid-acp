@@ -29,8 +29,7 @@ CLI_1_38_0 = {
     "cd": "Alias for /cwd",
     "clear": "Clear conversation context",
     "commands": "Manage custom commands",
-    "compact": "Compact this session in place",
-    "compress": "Alias for /compact",
+    "compress": "Alias for /compact in the terminal",
     "connectors": "Manage connectors",
     "context": "Inspect context usage",
     "copy": "Copy messages or session ID",
@@ -125,7 +124,6 @@ def command_names(root):
 
 # T3 accepts 128-character command IDs including the leading dollar.
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,126}")
-FIRST_TOKEN = re.compile(r"\S+")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 # Consume literal spans and shell lines before looking for mentions inside them.
 PROSE = re.compile(
@@ -189,15 +187,6 @@ def rewrite(text, is_skill):
     return "".join(result) + text[end:]
 
 
-def slash_command(blocks):
-    for block in blocks:
-        text = block["text"]
-        start, end = user_span(text)
-        token = FIRST_TOKEN.search(text, start, end)
-        if token:
-            return token[0][1:].lower() if text[token.start()] == "/" else None
-
-
 def encode(message):
     return json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n"
 
@@ -236,10 +225,9 @@ class Bridge:
         custom.pop("compact", None)
         for name in sorted(custom.keys() - native.keys()):
             commands.append({"name": name, "description": custom[name]})
-        cli_only = CLI_1_38_0.keys() - native.keys() - custom.keys()
-        for name in sorted(cli_only):
-            commands.append({"name": name, "description": "Droid CLI only: " + CLI_1_38_0[name]})
-        self.catalogs[session] = aliases, cli_only
+        for name in sorted(CLI_1_38_0.keys() - native.keys() - custom.keys()):
+            commands.append({"name": name, "description": "Droid CLI: " + CLI_1_38_0[name]})
+        self.catalogs[session] = aliases
         self.client(encode(message))
         waiting = self.pending.pop(session, None)
         if waiting:
@@ -265,19 +253,15 @@ class Bridge:
 
     def prompt(self, session, message, original=None):
         blocks = [b for b in message["params"]["prompt"] if b["type"] == "text"]
-        names, cli_only = self.catalogs.get(session, (None, None))
-        command = slash_command(blocks)
+        names = self.catalogs.get(session)
         if names is None:
-            # Wait for native command precedence without delaying unrelated traffic.
             is_local = lru_cache()(lambda name: self.is_skill(session, name))
-            if command in CLI_1_38_0 or any(rewrite(b["text"], is_local) != b["text"] for b in blocks):
+            if any(rewrite(b["text"], is_local) != b["text"] for b in blocks):
                 if session in self.pending:
                     self.fail(message, "Droid command discovery in progress.")
                 else:
                     self.pending[session] = (time.monotonic() + DISCOVERY_TIMEOUT, message)
                 return
-        elif command in cli_only:
-            return self.fail(message, f"Run /{command} in the standalone Droid CLI, not in this ACP chat.")
         elif names:
             for block in blocks:
                 text = rewrite(block["text"], names.__contains__)
