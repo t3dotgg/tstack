@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Expose Droid's ACP skill commands to T3 Code's dollar picker."""
+"""Expose Droid skills and native session compression to T3 Code over ACP."""
 
+from contextlib import suppress
 from functools import lru_cache
 import json
 import os
@@ -13,9 +14,15 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 
 DISCOVERY_TIMEOUT = 5
+COMPRESSION_TIMEOUT = 180
+HANDOFF_TIMEOUT = 30
+OPEN = ("session/new", "session/load", "session/resume", "session/fork")
+COMPRESS = re.compile(r"/(compress|compact)(?:[ \t]+(.+))?")
+PRIVATE_ID = "dstack-" + uuid.uuid4().hex + "-"
 # T3 accepts 128-character command IDs including the leading dollar.
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,126}")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
@@ -79,10 +86,98 @@ def encode(message):
     return json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n"
 
 
+def compression_command(blocks):
+    texts = []
+    for block in blocks:
+        if block["type"] != "text":
+            return None
+        text = block["text"]
+        if text.startswith(("<external_", "<runtime_info>", "<pull_request_linking>")):
+            continue
+        text = text.strip()
+        if text.startswith("<t3_code") and text.endswith("</user_request>"):
+            text = text.partition("<user_request>")[2][:-len("</user_request>")].strip()
+        texts.append(text)
+    return COMPRESS.fullmatch(texts[0]) if len(texts) == 1 else None
+
+
+def stream_command(argv):
+    # Keep process-only settings, privacy flags and the exact same Droid executable.
+    args = iter(argv)
+    command = []
+    for arg in args:
+        if arg in ("--output-format", "-o"):
+            next(args, None)
+        elif not arg.startswith("--output-format="):
+            command.append(arg)
+    return command + ["--input-format", "stream-jsonrpc", "--output-format", "stream-jsonrpc"]
+
+
+class Compression:
+    """Release one idle ACP session, compact it via Droid's stream API, then resume it."""
+
+    def __init__(self, message, instructions):
+        self.message = message
+        self.session = message["params"]["sessionId"]
+        self.instructions = instructions
+        self.proc = None
+        self.error = None
+        self.cancelled = False
+
+    def handoff(self, droid, method, **params):
+        self.method = method
+        self.id = PRIVATE_ID + uuid.uuid4().hex
+        self.deadline = time.monotonic() + HANDOFF_TIMEOUT
+        droid(encode({"jsonrpc": "2.0", "id": self.id, "method": method,
+                      "params": {"sessionId": self.session, **params}}))
+
+    def call(self, method, **params):
+        self.proc.stdin.write(encode({
+            "jsonrpc": "2.0", "factoryApiVersion": "1.0.0", "type": "request",
+            "id": method, "method": method, "params": params,
+        }))
+        self.proc.stdin.flush()
+        for line in self.proc.stdout:
+            response = json.loads(line)
+            if response.get("id") == method:
+                return response.get("result") or {}
+        return {}
+
+    def run(self, events):
+        # Only the main loop writes to ACP. The worker owns the separate stream.
+        error = "Droid could not load the saved session for compression."
+        try:
+            loaded = self.call("droid.load_session", sessionId=self.session)
+            if loaded.get("workingState") == "idle" and not loaded.get("isAgentLoopInProgress"):
+                error = "Droid did not confirm compression."
+                params = {"customInstructions": self.instructions} if self.instructions else {}
+                result = self.call("droid.compact_session", **params)
+                if result.get("newSessionId") == self.session and result.get("removedCount", 0) > 0:
+                    error = None
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        finally:
+            with suppress(BrokenPipeError):
+                self.proc.stdin.close()
+            self.proc.stdout.close()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+            events.put((self, error))
+
+
 class Bridge:
-    def __init__(self, client, droid):
+    def __init__(self, client, droid, events, command):
         self.client = client
         self.droid = droid
+        self.events = events
+        self.command = command
+        self.requests = {}
+        self.sessions = {}
+        self.jobs = {}
+        self.shortcuts = {}
         self.catalogs = {}
         self.pending = {}
         self.roots = [base / ".factory/skills" for base in (Path.home(), Path.cwd())]
@@ -99,35 +194,124 @@ class Bridge:
                 aliases[name] = {**item, "name": "$" + name}
         self.catalogs[session] = set(aliases)
         commands.extend(aliases.values())
+        self.shortcuts[session] = {"compress", "compact"} - existing
+        for name in sorted(self.shortcuts[session]):
+            commands.append({"name": name, "description": "Compress this session with Factory Droid"})
 
     def reply(self, message, **fields):
         self.client(encode({"jsonrpc": "2.0", "id": message["id"], **fields}))
 
+    def fail(self, message, reason):
+        self.reply(message, error={"code": -32000, "message": reason})
+
+    def shutdown(self):
+        self.pending.clear()
+        for job in self.jobs.values():
+            if job.proc:
+                job.proc.kill()
+                job.proc.wait()
+        self.jobs.clear()
+
+    def start_compression(self, session, message, instructions):
+        if session not in self.sessions:
+            return self.fail(message, "Reopen the Droid session before compressing.")
+        if session in self.pending or any(s == session for _, s, _ in self.requests.values()):
+            return self.fail(message, "Wait for the current Droid turn to finish before compressing.")
+        job = self.jobs[session] = Compression(message, instructions)
+        job.handoff(self.droid, "session/close")
+
+    def resume(self, job, error):
+        job.proc = None
+        job.error = job.error or error
+        job.handoff(self.droid, "session/resume", **self.sessions[job.session])
+
+    def handoff_reply(self, job, message):
+        if "error" in message:
+            if job.method == "session/resume":
+                self.sessions.pop(job.session, None)
+            del self.jobs[job.session]
+            return self.fail(job.message, f"Droid {job.method} failed. Reopen this thread.")
+        if job.method == "session/close":
+            if job.cancelled:
+                return self.resume(job, None)
+            try:
+                job.proc = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL)
+            except OSError:
+                return self.resume(job, "Could not launch Droid for compression.")
+            job.deadline = time.monotonic() + COMPRESSION_TIMEOUT
+            threading.Thread(target=job.run, args=(self.events,), daemon=True).start()
+            return
+        del self.jobs[job.session]
+        if job.cancelled:
+            return self.reply(job.message, result={"stopReason": "cancelled"})
+        if job.error:
+            return self.fail(job.message, job.error)
+        update = {"sessionUpdate": "agent_message_chunk",
+                  "content": {"type": "text", "text": "Droid compressed the conversation."}}
+        self.client(encode({"jsonrpc": "2.0", "method": "session/update",
+                            "params": {"sessionId": job.session, "update": update}}))
+        self.reply(job.message, result={"stopReason": "end_turn"})
+
+    def response(self, message, line):
+        key = message["id"]
+        if isinstance(key, str) and key.startswith(PRIVATE_ID):
+            for job in self.jobs.values():
+                if key == job.id:
+                    return self.handoff_reply(job, message)
+            return  # A late handoff response must never reach T3.
+        tracked = self.requests.pop(key, None)
+        if tracked and "result" in message:
+            method, session, context = tracked
+            if method in OPEN:
+                session = (message["result"] or {}).get("sessionId", session)
+                if session:
+                    self.sessions[session] = context
+            elif method == "session/close":
+                self.sessions.pop(session, None)
+        self.client(line)
+
     def expire(self):
+        timeout = None
+        for job in list(self.jobs.values()):
+            if job.deadline is None:
+                continue
+            remaining = job.deadline - time.monotonic()
+            if remaining > 0:
+                timeout = remaining if timeout is None else min(remaining, timeout)
+            elif job.proc:
+                job.error = "Droid compression timed out."
+                job.proc.kill()
+                job.deadline = None
+            else:
+                del self.jobs[job.session]
+                self.sessions.pop(job.session, None)
+                self.fail(job.message, f"Droid {job.method} timed out. Reopen this thread.")
         # All waits have the same duration, so insertion order is deadline order.
         while self.pending:
             session = next(iter(self.pending))
             deadline, message = self.pending[session]
             remaining = deadline - time.monotonic()
             if remaining > 0:
-                return remaining
+                return remaining if timeout is None else min(remaining, timeout)
             del self.pending[session]
-            self.reply(message, error={
-                "code": -32000,
-                "message": "Droid skill discovery timed out. Retry or use /name directly.",
-            })
-        return None
+            self.fail(message, "Droid command discovery timed out. Please retry.")
+        return timeout
 
     def prompt(self, session, message, original=None):
-        blocks = [b for b in message["params"]["prompt"] if b["type"] == "text"]
+        prompt = message["params"]["prompt"]
+        command = compression_command(prompt)
+        if command and command[1] in self.shortcuts.get(session, ()):
+            return self.start_compression(session, message, command[2])
+        blocks = [b for b in prompt if b["type"] == "text"]
         names = self.catalogs.get(session)
         if names is None:
             # Only defer possible local aliases. Never block cancellation, permission
             # replies or other sessions on a late available_commands_update.
             is_local = lru_cache()(self.is_skill)
-            if any(rewrite(b["text"], is_local) != b["text"] for b in blocks):
+            if command or any(rewrite(b["text"], is_local) != b["text"] for b in blocks):
                 if session in self.pending:
-                    self.reply(message, error={"code": -32000, "message": "Skill discovery in progress."})
+                    self.fail(message, "Droid command discovery in progress.")
                 else:
                     self.pending[session] = (time.monotonic() + DISCOVERY_TIMEOUT, message)
                 return
@@ -137,37 +321,59 @@ class Bridge:
                 if text != block["text"]:
                     block["text"] = text
                     original = None
+        self.requests[message["id"]] = ("session/prompt", session, None)
         self.droid(original or encode(message))
 
     def forward(self, line, from_droid):
         output = self.client if from_droid else self.droid
-        if from_droid and b"available_commands_update" not in line:
+        if from_droid and b"available_commands_update" not in line and b'"id"' not in line:
             return output(line)
         try:
             message = json.loads(line)
         except ValueError:
             return output(line)
-        if not isinstance(message, dict) or not isinstance(message.get("params"), dict):
+        if not isinstance(message, dict):
             return output(line)
         method = message.get("method")
+        if from_droid and not method and "id" in message:
+            return self.response(message, line)
+        if not isinstance(message.get("params"), dict):
+            return output(line)
         params = message["params"]
         session = params.get("sessionId")
+        if not from_droid and session in self.jobs:
+            job = self.jobs[session]
+            if method == "session/cancel":
+                job.cancelled = True
+                if job.proc:
+                    job.proc.kill()
+            elif "id" in message:
+                self.fail(message, "Droid compression is in progress.")
+            return
+        if not from_droid and "id" in message and method in (
+            *OPEN, "session/close", "session/set_config_option", "session/set_mode", "session/set_model",
+        ):
+            context = None
+            if method in OPEN:
+                context = {"cwd": params.get("cwd", os.getcwd()), "mcpServers": params.get("mcpServers", [])}
+            self.requests[message["id"]] = (method, session, context)
         if not session:
             return output(line)
         if from_droid and method == "session/update":
-            update = params["update"]
-            if update["sessionUpdate"] == "available_commands_update":
+            update = params.get("update") or {}
+            if update.get("sessionUpdate") == "available_commands_update":
                 self.advertise(session, update["availableCommands"])
                 self.client(encode(message))
                 waiting = self.pending.pop(session, None)
                 if waiting:
                     self.prompt(session, waiting[1])
                 return
-        elif not from_droid and method == "session/prompt":
+        elif not from_droid and method == "session/prompt" and "id" in message:
             return self.prompt(session, message, line)
         elif not from_droid and method in ("session/cancel", "session/close", "session/load", "session/resume"):
             if method != "session/cancel":
                 self.catalogs.pop(session, None)
+                self.shortcuts.pop(session, None)
             waiting = self.pending.pop(session, None)
             if waiting:
                 self.reply(waiting[1], result={"stopReason": "cancelled"})
@@ -176,6 +382,7 @@ class Bridge:
 
 def main():
     droid = shutil.which("droid") or str(Path.home() / ".local/bin/droid")
+    command = [droid, *sys.argv[1:]]
     events = queue.Queue(maxsize=64)
 
     def read(stream, from_droid):
@@ -190,13 +397,13 @@ def main():
             stream.flush()
         return send
 
-    with subprocess.Popen([droid, *sys.argv[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         def stop(signum, frame):
             proc.send_signal(signum)
 
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
-        bridge = Bridge(writer(sys.stdout.buffer), writer(proc.stdin))
+        bridge = Bridge(writer(sys.stdout.buffer), writer(proc.stdin), events, stream_command(command))
         for source, from_droid in ((os.fdopen(os.dup(0), "rb"), False), (proc.stdout, True)):
             threading.Thread(target=read, args=(source, from_droid), daemon=True).start()
         try:
@@ -205,15 +412,20 @@ def main():
                     from_droid, line = events.get(timeout=bridge.expire())
                 except queue.Empty:
                     continue
-                if line is not None:
+                if isinstance(from_droid, Compression):
+                    if not proc.stdin.closed:
+                        bridge.resume(from_droid, line)
+                elif line is not None:
                     bridge.forward(line, from_droid)
                 elif from_droid:
                     break
                 else:
-                    bridge.pending.clear()
+                    bridge.shutdown()
                     proc.stdin.close()
         except BrokenPipeError:
             proc.terminate()
+        finally:
+            bridge.shutdown()
         return proc.wait()
 
 

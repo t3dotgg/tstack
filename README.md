@@ -90,7 +90,7 @@ directory. The chat uses T3 Code's orchestration tools for delegation when
 available. In the standalone Droid CLI, use `/skills` to check discovery.
 Multi-model workflows require access to the selected models in that session.
 
-### Enable `$` skill mentions in T3 Code (optional)
+### Enable `$` skill mentions and session compression in T3 Code (optional)
 
 Droid advertises skills as bare ACP commands. T3 Code lists those as `/name`
 commands, but its `$` picker expects a separate skill entry. To support both
@@ -126,6 +126,19 @@ On timeout it returns an error instead of sending an untranslated prompt.
 Unadvertised custom commands from `.factory/commands` can still be typed as
 `/name`, but the bridge cannot suggest them. Avoid naming a custom command
 after a skill: Droid gives the command precedence.
+
+In an idle Factory chat, send `/compress` or T3's `/compact` on its own,
+without attachments. Add optional instructions on the same line, for example
+`/compress keep the test failures and next steps`. Restart T3 after updating
+an already enabled bridge. No reinstall is needed.
+
+The bridge temporarily closes the ACP session, runs Factory's native
+[`droid.compact_session`](https://docs.factory.com/droid-exec/stream-jsonrpc-reference#droidcompact_session)
+in a separate Droid process and resumes the same session without replaying
+history. It leaves commands already advertised by Droid alone. Tested with
+Droid 1.38.0. If compression fails or is cancelled, the bridge still tries
+to resume the saved session. Cancellation cannot undo an already saved
+summary. If resume fails, reopen the thread before continuing.
 
 The installer records its override in `~/.t3/userdata/.dstack-droid-bridge`.
 If you move the checkout, quit T3 Code and run `./install.sh --droid-bridge`
