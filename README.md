@@ -90,6 +90,49 @@ directory. The chat uses T3 Code's orchestration tools for delegation when
 available. In the standalone Droid CLI, use `/skills` to check discovery.
 Multi-model workflows require access to the selected models in that session.
 
+### Enable `$` skill mentions in T3 Code (optional)
+
+Droid advertises skills as bare ACP commands. T3 Code lists those as `/name`
+commands, but its `$` picker expects a separate skill entry. To support both
+forms, quit T3 Code and run these commands from this checkout:
+
+```bash
+./install.sh --droid-bridge
+./install.sh --check --droid-bridge
+```
+
+Restart T3 Code, open a fresh Factory Droid chat, and type `$cou` to look for
+`$council` without submitting it. You can also type `/council` directly.
+With **Show skills in slash menu** enabled, T3 may show `/skill:council`
+instead of `/council` because it removes duplicate menu entries. The bridge
+accepts all three forms, including multiple mentions in one message.
+
+The installer sets the existing Factory provider's **Executable override** to
+[scripts/droid-acp](scripts/droid-acp) in this checkout. Only run trusted
+versions of the checkout: the bridge handles the provider's
+stdio traffic. It forwards T3's arguments to `droid` on `PATH` or
+`~/.local/bin/droid`, rather than using T3's managed copy. A normal sync keeps
+this choice. Neither bridge switch replaces a different executable override.
+
+The bridge adds `$` aliases only for simple lowercase names advertised by
+Droid in the current session with a matching `SKILL.md` under
+`~/.factory/skills` or the launch directory's `.factory/skills`. Other
+commands stay available as `/name`. It translates mentions to slash tokens
+without reading skill bodies. Use backticks or fenced code blocks for literal
+mentions, especially when pasting shell commands. Lines starting with a tab or
+four spaces stay literal, including indented list items. If a mention arrives
+before discovery, the bridge waits up to five seconds without blocking cancellation.
+On timeout it returns an error instead of sending an untranslated prompt.
+Unadvertised custom commands from `.factory/commands` can still be typed as
+`/name`, but the bridge cannot suggest them. Avoid naming a custom command
+after a skill: Droid gives the command precedence.
+
+The installer records its override in `~/.t3/userdata/.dstack-droid-bridge`.
+If you move the checkout, quit T3 Code and run `./install.sh --droid-bridge`
+from the new location to update the path. To return to the registry executable
+instead, run `./install.sh --no-droid-bridge`. Restart T3 Code afterward.
+Both switches also perform the normal skill sync unless used with `--check`.
+
 ## Delegating models in T3 Code
 
 The parent chat keeps its provider. You can ask for “4 Neon as the reviewer”
@@ -135,17 +178,18 @@ next upstream merge is mechanical.
 | `leaving-pr-comments` | Covers issues; verified login via `gh api user`; check raw Markdown. |
 | `takeover` | None. |
 
-Also dstack only: `install.sh`, `tests/`, the CI workflow, and the
+Also dstack only: `install.sh`, `scripts/droid-acp`, `tests/`, the CI workflow, and the
 `agents/openai.yaml` files that upstream does not ship.
 
 ## Development
 
 ```bash
-tests/install.test.sh          # runs install.sh against throwaway HOME directories
-python3 tests/skills.test.py   # checks default models, provider routes, skill links, and PR rules
+tests/install.test.sh           # runs install.sh against throwaway HOME directories
+python3 tests/droid-acp.test.py # tests the bridge over stdio with a fake Droid
+python3 tests/skills.test.py    # checks default models, provider routes, skill links, and PR rules
 ```
 
-CI runs both tests, `shellcheck`, a frontmatter check, and a `pr-wait` startup
+CI runs these tests, `shellcheck`, a frontmatter check, and a `pr-wait` startup
 check on pushes to `main` and on pull requests.
 
 ## License

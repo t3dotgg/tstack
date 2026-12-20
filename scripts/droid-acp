@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""Expose Droid's ACP skill commands to T3 Code's dollar picker."""
+
+from functools import lru_cache
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+
+DISCOVERY_TIMEOUT = 5
+# T3 accepts 128-character command IDs including the leading dollar.
+NAME = re.compile(r"[a-z][a-z0-9_-]{0,126}")
+FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
+# Consume literal spans and shell lines before looking for mentions inside them.
+PROSE = re.compile(
+    r"(?<!`)(?P<ticks>`+)(?!`)[\s\S]*?(?<!`)(?P=ticks)(?!`)"
+    r"|^[ \t]*(?:\$ |[\w.]+=[^=]|(?:echo|printf)[ \t]+"
+    r"""|(?:export|local|declare|unset|read)[ \t]+(?:[$'"]|-\S|\w+=)).*"""
+    rf"|(?<!\S)(?:\$|/skill:)(?P<name>{NAME.pattern})(?P<punct>[.,!?:;)]*)(?=\s|$)(?![ \t]*=)",
+    re.MULTILINE,
+)
+
+
+def rewrite(text, is_skill):
+    if "$" not in text and "/skill:" not in text:
+        return text
+    # T3 can wrap a first turn in instructions and send runtime context separately.
+    start, end = 0, len(text)
+    if text.startswith(("<external_", "<runtime_info>", "<pull_request_linking>")):
+        return text
+    if text.startswith("<t3_code"):
+        start = text.find("<user_request>")
+        end = text.rfind("</user_request>")
+        if start < 0 or end < start:
+            return text
+        start += len("<user_request>")
+
+    def replace(match):
+        name = match["name"]
+        if not name or not is_skill(name):
+            return match[0]
+        # Droid only expands whitespace-delimited tokens, not "/name,".
+        return "/" + name + (" " + match["punct"] if match["punct"] else "")
+
+    result = [text[:start]]
+    pending = []
+
+    def flush():
+        if pending:
+            result.append(PROSE.sub(replace, "".join(pending)))
+            pending.clear()
+
+    fence = None
+    for line in text[start:end].splitlines(keepends=True):
+        marker = FENCE.match(line)
+        if fence or marker or not line.strip() or line.startswith(("    ", "\t")):
+            flush()
+            result.append(line)
+            if marker:
+                if not fence:
+                    fence = marker[1]
+                elif marker[1].startswith(fence) and not line[marker.end():].strip():
+                    fence = None
+        else:
+            pending.append(line)
+    flush()
+    return "".join(result) + text[end:]
+
+
+def encode(message):
+    return json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+class Bridge:
+    def __init__(self, client, droid):
+        self.client = client
+        self.droid = droid
+        self.catalogs = {}
+        self.pending = {}
+        self.roots = [base / ".factory/skills" for base in (Path.home(), Path.cwd())]
+
+    def is_skill(self, name):
+        return any((root / name / "SKILL.md").is_file() for root in self.roots)
+
+    def advertise(self, session, commands):
+        existing = {item["name"] for item in commands}
+        aliases = {}
+        for item in commands:
+            name = item["name"]
+            if NAME.fullmatch(name) and "$" + name not in existing and self.is_skill(name):
+                aliases[name] = {**item, "name": "$" + name}
+        self.catalogs[session] = set(aliases)
+        commands.extend(aliases.values())
+
+    def reply(self, message, **fields):
+        self.client(encode({"jsonrpc": "2.0", "id": message["id"], **fields}))
+
+    def expire(self):
+        # All waits have the same duration, so insertion order is deadline order.
+        while self.pending:
+            session = next(iter(self.pending))
+            deadline, message = self.pending[session]
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                return remaining
+            del self.pending[session]
+            self.reply(message, error={
+                "code": -32000,
+                "message": "Droid skill discovery timed out. Retry or use /name directly.",
+            })
+        return None
+
+    def prompt(self, session, message, original=None):
+        blocks = [b for b in message["params"]["prompt"] if b["type"] == "text"]
+        names = self.catalogs.get(session)
+        if names is None:
+            # Only defer possible local aliases. Never block cancellation, permission
+            # replies or other sessions on a late available_commands_update.
+            is_local = lru_cache()(self.is_skill)
+            if any(rewrite(b["text"], is_local) != b["text"] for b in blocks):
+                if session in self.pending:
+                    self.reply(message, error={"code": -32000, "message": "Skill discovery in progress."})
+                else:
+                    self.pending[session] = (time.monotonic() + DISCOVERY_TIMEOUT, message)
+                return
+        elif names:
+            for block in blocks:
+                text = rewrite(block["text"], names.__contains__)
+                if text != block["text"]:
+                    block["text"] = text
+                    original = None
+        self.droid(original or encode(message))
+
+    def forward(self, line, from_droid):
+        output = self.client if from_droid else self.droid
+        if from_droid and b"available_commands_update" not in line:
+            return output(line)
+        try:
+            message = json.loads(line)
+        except ValueError:
+            return output(line)
+        if not isinstance(message, dict) or not isinstance(message.get("params"), dict):
+            return output(line)
+        method = message.get("method")
+        params = message["params"]
+        session = params.get("sessionId")
+        if not session:
+            return output(line)
+        if from_droid and method == "session/update":
+            update = params["update"]
+            if update["sessionUpdate"] == "available_commands_update":
+                self.advertise(session, update["availableCommands"])
+                self.client(encode(message))
+                waiting = self.pending.pop(session, None)
+                if waiting:
+                    self.prompt(session, waiting[1])
+                return
+        elif not from_droid and method == "session/prompt":
+            return self.prompt(session, message, line)
+        elif not from_droid and method in ("session/cancel", "session/close", "session/load", "session/resume"):
+            if method != "session/cancel":
+                self.catalogs.pop(session, None)
+            waiting = self.pending.pop(session, None)
+            if waiting:
+                self.reply(waiting[1], result={"stopReason": "cancelled"})
+        output(line)
+
+
+def main():
+    droid = shutil.which("droid") or str(Path.home() / ".local/bin/droid")
+    events = queue.Queue(maxsize=64)
+
+    def read(stream, from_droid):
+        with stream:
+            for line in stream:
+                events.put((from_droid, line))
+        events.put((from_droid, None))
+
+    def writer(stream):
+        def send(line):
+            stream.write(line)
+            stream.flush()
+        return send
+
+    with subprocess.Popen([droid, *sys.argv[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        def stop(signum, frame):
+            proc.send_signal(signum)
+
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        bridge = Bridge(writer(sys.stdout.buffer), writer(proc.stdin))
+        for source, from_droid in ((os.fdopen(os.dup(0), "rb"), False), (proc.stdout, True)):
+            threading.Thread(target=read, args=(source, from_droid), daemon=True).start()
+        try:
+            while True:
+                try:
+                    from_droid, line = events.get(timeout=bridge.expire())
+                except queue.Empty:
+                    continue
+                if line is not None:
+                    bridge.forward(line, from_droid)
+                elif from_droid:
+                    break
+                else:
+                    bridge.pending.clear()
+                    proc.stdin.close()
+        except BrokenPipeError:
+            proc.terminate()
+        return proc.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

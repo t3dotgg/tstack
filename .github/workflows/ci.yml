@@ -29,3 +29,5 @@ jobs:
         run: python3 tests/skills.test.py
       - name: Test install.sh
         run: tests/install.test.sh
+      - name: Test Droid ACP bridge
+        run: python3 tests/droid-acp.test.py

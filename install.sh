@@ -20,6 +20,8 @@ FACTORY_SKILLS="$HOME/.factory/skills"
 
 CHECK_ONLY=0
 SKIP_DROID=0
+BRIDGE=keep
+USAGE="Usage: $0 [--check] [--skip-droid | --droid-bridge | --no-droid-bridge]"
 
 for arg in "$@"; do
   case "$arg" in
@@ -29,16 +31,27 @@ for arg in "$@"; do
     --skip-droid)
       SKIP_DROID=1
       ;;
+    --droid-bridge|--no-droid-bridge)
+      if [[ "$BRIDGE" != keep && "$BRIDGE" != "$arg" ]]; then
+        echo "$USAGE" >&2
+        exit 2
+      fi
+      BRIDGE="$arg"
+      ;;
     -h|--help)
-      echo "Usage: $0 [--check] [--skip-droid]"
+      echo "$USAGE"
       exit 0
       ;;
     *)
-      echo "Usage: $0 [--check] [--skip-droid]" >&2
+      echo "$USAGE" >&2
       exit 2
       ;;
   esac
 done
+if [[ "$SKIP_DROID" -eq 1 && "$BRIDGE" != keep ]]; then
+  echo "$USAGE" >&2
+  exit 2
+fi
 
 # Factory Droid prerequisites. Runs before anything is installed.
 check_droid_prereqs() {
@@ -102,16 +115,22 @@ configure_t3_droid() {
     return 1
   fi
   if [[ ! -f "$T3_SETTINGS" ]]; then
+    if [[ "$BRIDGE" != keep ]]; then
+      echo "ERROR: T3 Code settings not found at $T3_SETTINGS. Launch T3 Code first." >&2
+      return 1
+    fi
     echo "NOTE: T3 Code settings not found at $T3_SETTINGS; skipping its Factory Droid ACP provider." >&2
     echo "      Outside T3 Code, skills use native delegation. Re-run ./install.sh after launching T3 Code once." >&2
     return 0
   fi
 
-  python3 - "$T3_SETTINGS" "$CHECK_ONLY" <<'PY'
+  python3 - "$T3_SETTINGS" "$CHECK_ONLY" "$BRIDGE" "$REPO_ROOT/scripts/droid-acp" <<'PY'
 import json, os, stat, sys, tempfile
 
 path = sys.argv[1]
 check_only = sys.argv[2] == "1"
+bridge, executable = sys.argv[3:]
+executable = os.path.realpath(executable)
 
 try:
     with open(path, "r", encoding="utf-8") as f:
@@ -136,19 +155,56 @@ existing = optional_object(instances, "acpRegistry_factory-droid")
 entry = existing or {}
 cfg = optional_object(entry, "config") or {}
 
+override = cfg.get("commandPath")
+if override is None:
+    override = ""
+if not isinstance(override, str):
+    sys.exit("ERROR: Expected a string for the Factory Droid executable override.")
+
+# Remember the exact override we set, not just its filename. After a move the
+# old path no longer resolves, and a different user's droid-acp is not ours.
+receipt = os.path.join(os.path.dirname(path), ".dstack-droid-bridge")
+previous = None
+if os.path.lexists(receipt):
+    if os.path.islink(receipt) or not os.path.isfile(receipt):
+        sys.exit(f"ERROR: Expected a regular file at {receipt}.")
+    try:
+        with open(receipt, encoding="utf-8") as f:
+            previous = json.load(f)["commandPath"]
+        if not isinstance(previous, str) or not previous.endswith("/scripts/droid-acp"):
+            raise ValueError("invalid bridge path")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        sys.exit(f"ERROR: Cannot verify {receipt}: {exc}")
+
+managed = override == previous
+if bridge != "keep" and (cfg.get("source") == "local" or (override and not managed)):
+    sys.exit("ERROR: Refusing to change a custom Factory Droid executable. "
+             "Check the provider's Executable override in T3 Code.")
+target = override
+if bridge == "--droid-bridge":
+    target = executable
+elif bridge == "--no-droid-bridge":
+    target = ""
+change_bridge = target != override
+if target and (managed or change_bridge) and not (os.path.isfile(target) and os.access(target, os.X_OK)):
+    sys.exit(f"ERROR: Missing or non-executable Droid bridge: {target}. "
+             "Run ./install.sh --droid-bridge to repair or --no-droid-bridge to remove it.")
+
 is_valid = (
     entry.get("driver") == "acpRegistry"
     and entry.get("enabled") is True
     and cfg.get("agentId") == "factory-droid"
 )
 
-if is_valid:
+if is_valid and not change_bridge:
     if not check_only:
         print(f"Factory Droid ACP provider already configured in {path}.")
     sys.exit(0)
 
 if check_only:
-    if existing is None:
+    if change_bridge:
+        print(f"DIFFERS: Factory Droid executable override in {path} (expected {bridge})")
+    elif existing is None:
         print(f"MISSING: acpRegistry_factory-droid in {path}")
     else:
         print(f"MISCONFIGURED: acpRegistry_factory-droid in {path} (disabled or invalid config)")
@@ -158,6 +214,11 @@ entry["driver"] = "acpRegistry"
 entry.setdefault("displayName", "Factory Droid")
 entry["enabled"] = True
 cfg["agentId"] = "factory-droid"
+if change_bridge:
+    if target:
+        cfg["commandPath"] = target
+    else:
+        cfg.pop("commandPath")
 cfg.setdefault("distribution", "auto")
 cfg.setdefault(
     "registryIconUrl",
@@ -167,27 +228,45 @@ entry["config"] = cfg
 instances["acpRegistry_factory-droid"] = entry
 data["providerInstances"] = instances
 
-mode = stat.S_IMODE(os.stat(path).st_mode)
-tmp_path = None
+def write_json(destination, value, mode):
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=os.path.dirname(destination),
+            prefix=".settings.", suffix=".tmp", delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            json.dump(value, tmp, indent=2)
+            tmp.write("\n")
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, destination)
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
 try:
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=os.path.dirname(path),
-        prefix=".settings.",
-        suffix=".tmp",
-        delete=False,
-    ) as tmp:
-        tmp_path = tmp.name
-        json.dump(data, tmp, indent=2, ensure_ascii=False)
-        tmp.write("\n")
-    os.chmod(tmp_path, mode)
-    os.replace(tmp_path, path)
+    if change_bridge and target:
+        write_json(receipt, {"commandPath": target}, 0o600)
+    try:
+        write_json(path, data, stat.S_IMODE(os.stat(path).st_mode))
+    except OSError:
+        # A failed relocation must not lose ownership of the old override.
+        if change_bridge and target:
+            if previous is None:
+                os.unlink(receipt)
+            else:
+                write_json(receipt, {"commandPath": previous}, 0o600)
+        raise
 except OSError as exc:
-    if tmp_path and os.path.exists(tmp_path):
-        os.unlink(tmp_path)
-    sys.exit(f"ERROR: Could not update {path}: {exc}")
+    sys.exit(f"ERROR: Could not update Factory Droid configuration: {exc}")
+if change_bridge and not target:
+    try:
+        os.unlink(receipt)
+    except OSError as exc:
+        print(f"WARNING: Could not remove {receipt}: {exc}", file=sys.stderr)
 print(f"Installed Factory Droid ACP provider (acpRegistry_factory-droid) in {path}.")
+if change_bridge:
+    print(f"Droid executable: {target or 'T3 Code registry default'}")
 print("Restart T3 Code if it is running so it picks up the new provider.")
 PY
 }

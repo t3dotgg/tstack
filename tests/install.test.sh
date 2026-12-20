@@ -52,7 +52,7 @@ with_t3() { # with_t3 <home> <settings json>
 }
 
 t3_query() { # t3_query <home> <python expression over d>
-  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if eval(sys.argv[2]) else 1)' \
+  python3 -c 'import json,os,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if eval(sys.argv[2]) else 1)' \
     "$1/.t3/userdata/settings.json" "$2"
 }
 
@@ -197,7 +197,84 @@ run "$h" "$h/bin:$BASE_PATH"
 expect "Factory refuses a symlink replacing a managed skill" rc_is 1
 expect "Factory leaves the symlink intact" test -L "$factory/full-send"
 
-# 9. Install a disposable source tree, then retire one skill across all four
+bridge_runnable() {
+  t3_query "$1" 'os.access(d["providerInstances"]["acpRegistry_factory-droid"]["config"]["commandPath"], os.X_OK)'
+}
+
+registry_default() {
+  t3_query "$1" '"commandPath" not in d["providerInstances"]["acpRegistry_factory-droid"]["config"]'
+}
+
+# 9. The optional bridge must not replace another executable or change a normal sync.
+h="$(new_home)"
+with_droid "$h"
+run "$h" "$h/bin:$BASE_PATH" --droid-bridge
+expect "bridge requires T3 settings before installing" rc_is 1
+expect "bridge failure installs no skills" test ! -e "$h/.factory/skills"
+with_t3 "$h" '{"theme":"dark","extra":"\ud83d"}'
+run "$h" "$h/bin:$BASE_PATH" --droid-bridge
+expect "bridge installs successfully" rc_is 0
+expect "bridge retains registry routing" t3_query "$h" \
+  'd["theme"] == "dark" and d["providerInstances"]["acpRegistry_factory-droid"]["config"]["agentId"] == "factory-droid"'
+expect "bridge preserves escaped settings" t3_query "$h" 'd["extra"] == "\ud83d"'
+expect "bridge uses a runnable override" bridge_runnable "$h"
+cp "$h/.t3/userdata/settings.json" "$h/bridge.json"
+run "$h" "$h/bin:$BASE_PATH" --check --droid-bridge
+expect "bridge check passes" rc_is 0
+run "$h" "$h/bin:$BASE_PATH"
+expect "normal sync preserves bridge" cmp "$h/bridge.json" "$h/.t3/userdata/settings.json"
+run "$h" "$h/bin:$BASE_PATH" --no-droid-bridge --check
+expect "check reports enabled bridge" rc_is 1
+expect "check leaves bridge intact" cmp "$h/bridge.json" "$h/.t3/userdata/settings.json"
+run "$h" "$h/bin:$BASE_PATH" --no-droid-bridge
+expect "bridge removal succeeds" rc_is 0
+expect "bridge removal restores registry default" registry_default "$h"
+run "$h" "$h/bin:$BASE_PATH" --check --droid-bridge
+expect "bridge check detects missing override" rc_is 1
+with_t3 "$h" '{"providerInstances":{"acpRegistry_factory-droid":{"config":{"commandPath":"/custom"}}}}'
+cp "$h/.t3/userdata/settings.json" "$h/custom.json"
+for flag in --droid-bridge --no-droid-bridge; do
+  run "$h" "$h/bin:$BASE_PATH" "$flag"
+  expect "$flag refuses another executable override" rc_is 1
+  expect "$flag leaves custom settings intact" cmp "$h/custom.json" "$h/.t3/userdata/settings.json"
+done
+ln -s "$REPO_ROOT/scripts/droid-acp" "$h/custom"
+with_t3 "$h" "{\"providerInstances\":{\"acpRegistry_factory-droid\":{\"config\":{\"commandPath\":\"$h/custom\"}}}}"
+run "$h" "$h/bin:$BASE_PATH" --no-droid-bridge
+expect "a personal symlink to the bridge is not installer-owned" rc_is 1
+
+# 10. Relocation must not strand the override or claim another checkout's executable.
+h="$(new_home)"
+with_droid "$h"
+with_t3 "$h" '{}'
+mkdir -p "$WORK/original/skills"
+cp "$INSTALL" "$WORK/original/install.sh" || exit 1
+cp -R "$REPO_ROOT/scripts" "$WORK/original/" || exit 1
+cp -R "$REPO_ROOT/skills/council" "$WORK/original/skills/" || exit 1
+ln -s "$WORK/original" "$WORK/link"
+INSTALL="$WORK/link/install.sh"
+run "$h" "$h/bin:$BASE_PATH" --droid-bridge
+expect "bridge installs via symlink" rc_is 0
+mv "$WORK/original" "$WORK/moved"
+INSTALL="$WORK/moved/install.sh"
+run "$h" "$h/bin:$BASE_PATH" --check
+expect "check detects a stale managed bridge" rc_is 1
+expect "check identifies missing executable" out_has "Missing or non-executable Droid bridge"
+run "$h" "$h/bin:$BASE_PATH" --no-droid-bridge
+expect "moved checkout can remove its former override" rc_is 0
+expect "moved checkout restores default executable" registry_default "$h"
+run "$h" "$h/bin:$BASE_PATH" --droid-bridge
+mv "$WORK/moved" "$WORK/relocated"
+INSTALL="$WORK/relocated/install.sh"
+run "$h" "$h/bin:$BASE_PATH" --droid-bridge
+expect "explicit enable repairs the moved bridge" rc_is 0
+expect "repaired bridge points to a runnable executable" bridge_runnable "$h"
+with_t3 "$h" '{"providerInstances":{"acpRegistry_factory-droid":{"config":{"commandPath":"/other/scripts/droid-acp"}}}}'
+run "$h" "$h/bin:$BASE_PATH" --no-droid-bridge
+expect "another override with the same filename is protected" rc_is 1
+INSTALL="$REPO_ROOT/install.sh"
+
+# 11. Install a disposable source tree, then retire one skill across all four
 # harnesses. Only unchanged copies should disappear.
 h="$(new_home)"
 mkdir -p "$WORK/repo/skills" || exit 1
@@ -251,7 +328,11 @@ expect "retired Factory skill pruned on normal install" test ! -e "$factory/reti
 expect "modified retired Factory skill preserved" grep -qx personal "$factory/retired-edited/SKILL.md"
 expect "Factory pruning succeeds" rc_is 0
 
-# 10. Bad arguments.
+# 12. Bad arguments.
+run "$h" "$BASE_PATH" --skip-droid --droid-bridge
+expect "bridge conflicts with skipping Droid" rc_is 2
+run "$h" "$BASE_PATH" --droid-bridge --no-droid-bridge
+expect "conflicting bridge switches fail" rc_is 2
 run "$(new_home)" "$BASE_PATH" --nope
 expect "unknown flag exits 2" rc_is 2
 
