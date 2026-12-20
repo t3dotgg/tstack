@@ -8,6 +8,10 @@ description: Trigger this if the user says 'full stop' or 'full-stop', even as a
 Complete the task end-to-end until the PR is ready for the user to merge. Never
 merge it.
 
+If delegating any work to an OpenAI model, follow
+[openai-droid](../openai-droid/SKILL.md) before the first provider lookup
+or agent launch, including for implementation.
+
 ## Permissions and guardrails
 
 - You may commit, push, rebase, and `--force-with-lease` on this task's branch.

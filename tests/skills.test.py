@@ -24,7 +24,7 @@ if sol != council:
 
 if not (skills / "openai-droid" / "SKILL.md").is_file():
     raise SystemExit("Missing shared routing skill: openai-droid/SKILL.md")
-for name in ("sol-loop", "council"):
+for name in ("full-send", "full-stop", "sol-loop", "council"):
     if "](../openai-droid/SKILL.md)" not in read_skill(name):
         raise SystemExit(f"{name}: missing link to openai-droid/SKILL.md")
 

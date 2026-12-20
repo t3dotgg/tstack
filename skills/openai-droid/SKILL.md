@@ -1,19 +1,25 @@
 ---
 name: openai-droid
-description: Prefer Factory Droid ACP when delegating OpenAI models in T3 Code.
+description: Use before delegating any OpenAI work in T3 Code, including implementation, research, and review.
 ---
 
 # OpenAI via Factory Droid
 
-Outside T3 Code, use native delegation. In T3 Code, prefer Factory Droid ACP
-unless the user specifies another provider.
+Honor explicit provider choices. Outside T3 Code, default to native delegation.
+In T3 Code, prefer Factory Droid ACP for every OpenAI delegate, even when
+the parent runs the same model on Codex.
 
-- When the model is known, include `search: "<slug>"` in the initial
-  `orchestrator_capabilities` call. A truncated list can omit available models.
-- Target `acpRegistry_factory-droid` with `custom:chatgpt/<slug>` using the
-  selected model's bare slug. Never use Factory's built-in OpenAI models.
-- In `target.options`, set the requested `reasoning_effort` and use
+- Plan the OpenAI roles before the first `orchestrator_capabilities` call.
+  Include `search: "<slug>"` when the selected model's bare slug is known.
+  A truncated catalog can omit available models.
+- For Droid, use `delegate_task` with `target.providerInstanceId` set to
+  `acpRegistry_factory-droid` and `target.model` set to `custom:chatgpt/<slug>`.
+  Native `spawn_agent` inherits Codex on a Codex parent. Never use Factory's
+  built-in OpenAI models.
+- In Droid's `target.options`, set `reasoning_effort` when requested and
   `autonomy_level: "normal"` for read-only reviews.
 
-If the preferred route is unavailable, use normal delegation for the same
-model when permitted. Report any fallback or blocker. Never substitute models.
+If the route is unavailable, including when the harness mandates native
+delegation, report why. If the user required that provider, stop. Otherwise
+use normal delegation for the same model only when permitted. Report any
+fallback. Never substitute models.

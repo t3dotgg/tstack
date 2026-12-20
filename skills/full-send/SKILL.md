@@ -8,6 +8,10 @@ description: Trigger this if the user says 'full send' or 'full-send'.
 Complete the task end-to-end unattended, from current state to a merged PR.
 Only assume this autonomy when the user explicitly says "full send".
 
+If delegating any work to an OpenAI model, follow
+[openai-droid](../openai-droid/SKILL.md) before the first provider lookup
+or agent launch, including for implementation.
+
 ## Permissions granted
 
 - Merge the PR once the merge gate passes.
