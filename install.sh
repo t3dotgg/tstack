@@ -272,6 +272,9 @@ if [[ "$SKIP_DROID" -eq 0 ]]; then
       exit 1
     fi
     droid_failed=1
+  elif [[ -f "$T3_SETTINGS" ]]; then
+    python3 "$REPO_ROOT/scripts/check-droid-compact.py" ||
+      echo "WARNING: Could not verify whether Factory Droid ACP advertises /compact." >&2
   fi
 fi
 

@@ -51,6 +51,52 @@ with_t3() { # with_t3 <home> <settings json>
   chmod 600 "$1/.t3/userdata/settings.json"
 }
 
+with_acp() {
+  with_droid "$1"
+  cat > "$1/bin/droid" <<'PY'
+#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+home = Path.home()
+mode = (home / "mode").read_text().strip()
+assert sys.argv[1] == "acp" and "--no-cloud-sync" in sys.argv
+assert json.loads(Path(sys.argv[sys.argv.index("--settings") + 1]).read_text())["hooks"]["hooksDisabled"]
+
+def reply(**data):
+    print(json.dumps({"jsonrpc": "2.0", **data}), flush=True)
+
+def update(session, name):
+    reply(method="session/update", params={"sessionId": session, "update": {
+        "sessionUpdate": "available_commands_update", "availableCommands": [{"name": name}]}})
+
+with (home / "calls").open("a") as log:
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request["method"]
+        print(method, file=log, flush=True)
+        if method == "initialize":
+            reply(id=request["id"], result={"agentCapabilities": {"sessionCapabilities": {"close": {}}}})
+        elif method == "session/new":
+            assert Path(request["params"]["cwd"]).resolve() == Path.cwd()
+            assert request["params"]["mcpServers"] == []
+            if mode == "error":
+                reply(id=request["id"], error={"code": -32000, "message": "private diagnostic"})
+                break
+            update("other", "compact")
+            if mode == "compact":
+                update("test", mode)
+            reply(id=request["id"], result={"sessionId": "test"})
+            if mode != "compact":
+                update("test", mode)
+        elif method == "session/close":
+            assert request["params"]["sessionId"] == "test"
+            reply(id=request["id"], result={})
+        else:
+            sys.exit(1)
+PY
+}
+
 t3_query() { # t3_query <home> <python expression over d>
   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if eval(sys.argv[2]) else 1)' \
     "$1/.t3/userdata/settings.json" "$2"
@@ -82,6 +128,7 @@ with_droid "$h"
 run "$h" "$h/bin:$BASE_PATH"
 expect "droid without T3 Code exits 0" rc_is 0
 expect "droid without T3 Code prints a note" out_has "T3 Code settings not found"
+expect "no ACP warning without T3 Code" out_lacks "/compact"
 factory="$h/.factory/skills"
 expect "Factory receives full-send without T3 Code" test -f "$factory/full-send/SKILL.md"
 expect "Factory receives executable helpers" test -x "$factory/babysit-pr/scripts/pr-wait"
@@ -117,6 +164,37 @@ expect "settings file mode stays 600" python3 -c \
   "$h/.t3/userdata/settings.json"
 run "$h" "$h/bin:$BASE_PATH" --check
 expect "--check passes after provider is added" rc_is 0
+expect "no ACP response gives an inconclusive warning" out_has "Could not verify"
+
+# Command discovery is advisory. /compress alone is not T3 Code's /compact.
+h="$(new_home)"
+with_acp "$h"
+with_t3 "$h" '{}'
+echo compress > "$h/mode"
+run "$h" "$h/bin:$BASE_PATH"
+expect "missing /compact does not block installation" rc_is 0
+expect "only this session's compact command counts" out_has "does not advertise /compact"
+expect "probe never sends a prompt" test "$(cat "$h/calls")" = $'initialize\nsession/new\nsession/close'
+cp "$h/.t3/userdata/settings.json" "$h/before.json"
+echo compact > "$h/mode"
+run "$h" "$h/bin:$BASE_PATH" --check
+expect "advertised /compact passes --check" rc_is 0
+expect "early command update is recognized" out_has "Factory Droid ACP advertises /compact"
+expect "ACP check preserves T3 settings" cmp "$h/before.json" "$h/.t3/userdata/settings.json"
+echo error > "$h/mode"
+run "$h" "$h/bin:$BASE_PATH" --check
+expect "ACP failure does not block --check" rc_is 0
+expect "ACP failure is not reported as missing support" out_has "Could not verify"
+expect "ACP error details remain private" out_lacks "private diagnostic"
+rm "$h/calls"
+run "$h" "$h/bin:$BASE_PATH" --skip-droid
+run "$h" "$h/bin:$BASE_PATH" --check --skip-droid
+expect "--skip-droid never starts ACP" test ! -e "$h/calls"
+mkdir -p "$h/.local/bin"
+mv "$h/bin/droid" "$h/.local/bin/droid"
+echo compact > "$h/mode"
+run "$h" "$BASE_PATH" --check
+expect "off-PATH Droid can report /compact" out_has "Factory Droid ACP advertises /compact"
 
 # 6. A disabled provider is re-enabled; null providerInstances is handled.
 h="$(new_home)"
@@ -200,8 +278,9 @@ expect "Factory leaves the symlink intact" test -L "$factory/full-send"
 # 9. Install a disposable source tree, then retire one skill across all four
 # harnesses. Only unchanged copies should disappear.
 h="$(new_home)"
-mkdir -p "$WORK/repo/skills" || exit 1
+mkdir -p "$WORK/repo/skills" "$WORK/repo/scripts" || exit 1
 cp "$INSTALL" "$WORK/repo/install.sh" || exit 1
+cp "$REPO_ROOT/scripts/check-droid-compact.py" "$WORK/repo/scripts/" || exit 1
 cp -R "$REPO_ROOT/skills/sol-loop" "$WORK/repo/skills/" || exit 1
 cp -R "$REPO_ROOT/skills/council" "$WORK/repo/skills/retired-skill" || exit 1
 cp -R "$REPO_ROOT/skills/full-stop" "$WORK/repo/skills/retired-edited" || exit 1
