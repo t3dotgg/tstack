@@ -34,8 +34,9 @@ Some skills call others. Install the ones they need too:
 ```bash
 git clone git@github.com:ddv1982/dstack.git
 cd dstack
-./install.sh          # syncs all skills to Claude Code, Codex, and Gemini
-./install.sh --check  # verifies installed copies match this repo
+./install.sh               # syncs all skills + configures Factory Droid ACP in T3 Code
+./install.sh --check       # verifies installed skills and Factory Droid ACP config
+./install.sh --skip-droid  # syncs skills only (skips Factory Droid ACP setup)
 ```
 
 Or copy manually:
