@@ -9,19 +9,23 @@ Before auditing, address outstanding PR comments, fix known issues, and run
 checks (skip fixes to code being replaced).
 
 Run three read-only delegates in parallel (one strong model from each of three
-different providers at `high` reasoning effort):
+different providers at `high` reasoning effort unless the user asks for another
+effort):
 
 - If the user names council members, use those.
 - Otherwise use GPT Sol 6.1 (`gpt-6.1-sol`) for the OpenAI member and the
   latest flagship model from each of the other two providers (for example,
-  Claude Opus and Gemini's flagship model). Do not select Sol 6.2 or a
-  latest-Sol alias.
+  Claude Opus and Gemini's flagship model). Never pick Sol 6.2 or a latest-Sol
+  alias unless asked.
 
-In T3 Code, resolve exact model IDs with `orchestrator_capabilities` and launch
-each round with a fresh `delegate_task` (never `t3_thread_send`). Elsewhere,
-use the harness's subagent tools. If you cannot reach three providers, or Sol
-6.1 or any named member is unavailable, report the blocker instead of
-substituting.
+Route the OpenAI member using [openai-droid](../openai-droid/SKILL.md) (Factory
+Droid `custom:chatgpt/<slug>` primary, read-only; normal T3 Code / harness
+resolution as fallback). In T3 Code, resolve models with
+`orchestrator_capabilities` and launch each round with a fresh `delegate_task`
+(never `t3_thread_send`); elsewhere, use the harness's subagent tools for the
+other providers. If you cannot reach three providers or any selected/named
+member is unavailable, report the blocker instead of substituting another
+model.
 
 Brief each delegate neutrally — state the goal, diff, and checks without
 priming them with your own conclusions or asking them to confirm your approach.

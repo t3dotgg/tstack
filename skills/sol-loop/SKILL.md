@@ -13,20 +13,19 @@ immediately.
 
 ## Reviewer
 
-Use GPT Sol 6.1 (`gpt-6.1-sol`) at `medium` reasoning effort (when supported)
-unless the user explicitly names another version or effort. Do not select Sol
-6.2 or a latest-Sol alias.
+Use GPT Sol 6.1 (`gpt-6.1-sol`) at `medium` reasoning effort unless the user
+names another OpenAI model/effort or asks to match the thread's OpenAI
+`inheritedModel`. Never pick Sol 6.2 or a latest-Sol alias unless asked.
 
-In T3 Code, resolve the exact Sol 6.1 model ID with `orchestrator_capabilities`
-and pass `target.model` (plus `target.options.reasoningEffort` when supported)
-on a fresh `delegate_task` (`role: "review"`, `mode: "async"`) with a new
-`clientRequestId` per round — never `t3_thread_send`, `create_threads`, or
-`t3_thread_launch`. Outside T3 Code, use a native Sol 6.1 subagent. If the
-selected version is unavailable, report the blocker instead of substituting.
+Route the OpenAI reviewer using [openai-droid](../openai-droid/SKILL.md)
+(Factory Droid `custom:chatgpt/<slug>` primary, read-only; normal T3 Code /
+harness resolution as fallback).
 
-One reviewer at a time; it must not start subagents. Do not edit scoped files
-while review runs. A timeout, error, or missing reply is not approval — cancel,
-confirm it stopped, and restart.
+In T3 Code, start a fresh `delegate_task` (`role: "review"`, `mode: "async"`)
+with a new `clientRequestId` per round — never `t3_thread_send`,
+`create_threads`, or `t3_thread_launch`. One reviewer at a time; it must not
+start subagents. Do not edit scoped files while review runs. A timeout, error,
+or missing reply is not approval — cancel, confirm it stopped, and restart.
 
 ## Budget
 
@@ -84,13 +83,13 @@ from review changes, stop immediately and check with the user before doing more.
 Run another round only if a blocker or `should` is still open, or if behavior
 code changed after the last review.
 
-Send a fresh review task (or follow up the saved subagent outside T3 Code) with
-the original brief, what you fixed or disputed (with evidence), and the diff
-since the last round. Ask the reviewer to check only open findings and changed
-code, and mark each old ID as `resolved` or `still open: <reason>`. If a
-follow-up round raises brand-new objections on untouched code outside open IDs
-and the changed lines, treat them as scope drift (decline as out of scope /
-follow-up) rather than extending the loop.
+Send a fresh review task (or a new `droid exec` run / saved native subagent
+outside T3 Code) with the original brief, what you fixed or disputed (with
+evidence), and the diff since the last round. Ask the reviewer to check only open findings and changed code,
+and mark each old ID as `resolved` or `still open: <reason>`. If a follow-up
+round raises brand-new objections on untouched code outside open IDs and the
+changed lines, treat them as scope drift (decline as out of scope / follow-up)
+rather than extending the loop.
 
 ## 5. Finish
 
