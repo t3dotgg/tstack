@@ -114,3 +114,7 @@ check on pushes to `main` and on pull requests.
 ## License
 
 [MIT](LICENSE)
+
+[Theo Browne](https://github.com/t3dotgg) created the original
+[tstack](https://github.com/t3dotgg/tstack) project.
+[Douwe de Vries](https://github.com/ddv1982) maintains and extends this fork.
