@@ -90,17 +90,6 @@ directory. The chat uses T3 Code's orchestration tools for delegation when
 available. In the standalone Droid CLI, use `/skills` to check discovery.
 Multi-model workflows require access to the selected models in that session.
 
-When T3 Code is configured, `./install.sh` and `./install.sh --check` open a
-blank local Droid ACP session in a temporary directory to see whether it
-advertises `/compact`. They send no prompt and do not test compression on
-your conversation. Missing support or an inconclusive check produces a
-warning, not an installation failure. `--skip-droid` skips the probe.
-
-T3 Code looks for `/compact` in the ACP command list. The standalone
-[Droid CLI](https://docs.factory.com/droid-cli/cli-reference) uses `/compress`
-instead. A custom command that sends `/compress` as chat text doesn't trigger
-native compression, so dstack doesn't install one.
-
 ## Delegating models in T3 Code
 
 The parent chat keeps its provider. You can ask for “4 Neon as the reviewer”
