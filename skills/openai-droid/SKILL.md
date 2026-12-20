@@ -9,9 +9,10 @@ Honor explicit provider choices. Outside T3 Code, default to native delegation.
 In T3 Code, prefer Factory Droid ACP for every OpenAI delegate, even when
 the parent runs the same model on Codex.
 
-- Plan the OpenAI roles before the first `orchestrator_capabilities` call.
-  Include `search: "<slug>"` when the selected model's bare slug is known.
-  A truncated catalog can omit available models.
+- Plan all roles before calling `orchestrator_capabilities`. For one known
+  model, use `search: "<slug>"`. For multiple models, omit the filter so
+  other providers' models stay visible. A shortened catalog can omit valid
+  Droid IDs. If Droid can run children, use the exact ID below for a known slug.
 - For Droid, use `delegate_task` with `target.providerInstanceId` set to
   `acpRegistry_factory-droid` and `target.model` set to `custom:chatgpt/<slug>`.
   Native `spawn_agent` inherits Codex on a Codex parent. Never use Factory's

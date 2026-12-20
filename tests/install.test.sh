@@ -63,12 +63,14 @@ expect "missing droid exits 1" rc_is 1
 expect "missing droid prints install instructions" out_has "app.factory.ai/cli"
 expect "missing droid names the ChatGPT provider" out_has "ChatGPT/Codex provider is not configured"
 expect "missing droid installs nothing" test ! -e "$h/.claude/skills"
+expect "missing droid creates no Factory skills" test ! -e "$h/.factory/skills"
 
 # 2. --skip-droid installs skills only.
 h="$(new_home)"
 run "$h" "$BASE_PATH" --skip-droid
 expect "--skip-droid exits 0" rc_is 0
 expect "--skip-droid syncs skills" test -f "$h/.codex/skills/sol-loop/SKILL.md"
+expect "--skip-droid does not create Factory files" test ! -e "$h/.factory"
 run "$h" "$BASE_PATH" --check --skip-droid
 expect "--check --skip-droid passes after install" rc_is 0
 run "$h" "$BASE_PATH" --check
@@ -80,6 +82,10 @@ with_droid "$h"
 run "$h" "$h/bin:$BASE_PATH"
 expect "droid without T3 Code exits 0" rc_is 0
 expect "droid without T3 Code prints a note" out_has "T3 Code settings not found"
+factory="$h/.factory/skills"
+expect "Factory receives full-send without T3 Code" test -f "$factory/full-send/SKILL.md"
+expect "Factory receives executable helpers" test -x "$factory/babysit-pr/scripts/pr-wait"
+expect "Factory gets its own manifest" test -f "$factory/.dstack-manifest"
 run "$h" "$h/bin:$BASE_PATH" --check
 expect "--check passes without T3 Code" rc_is 0
 
@@ -101,6 +107,7 @@ expect "--check fails before provider is added" rc_is 1
 expect "--check reports the missing provider" out_has "MISSING: acpRegistry_factory-droid"
 run "$h" "$h/bin:$BASE_PATH"
 expect "install with T3 Code exits 0" rc_is 0
+expect "Factory receives routing skill with T3 Code" test -f "$h/.factory/skills/openai-droid/SKILL.md"
 expect "provider is added and enabled" t3_query "$h" \
   'd["providerInstances"]["acpRegistry_factory-droid"]["enabled"] is True and d["providerInstances"]["acpRegistry_factory-droid"]["config"]["agentId"] == "factory-droid"'
 expect "existing settings are preserved" t3_query "$h" \
@@ -152,27 +159,69 @@ run "$h" "$h/bin:$BASE_PATH"
 expect "unexpected Droid config type exits 1" rc_is 1
 expect "invalid nested config is preserved" cmp "$h/original.json" "$h/.t3/userdata/settings.json"
 
-# 8. Install a disposable source tree, then retire one skill across all three
-# harnesses. Only the unchanged copy should disappear.
+# 8. Protect existing Factory skills before configuring T3 or syncing any target.
+h="$(new_home)"
+with_droid "$h"
+with_t3 "$h" '{}'
+factory="$h/.factory/skills"
+mkdir -p "$factory/full-send" "$factory/unrelated"
+echo "personal" > "$factory/full-send/SKILL.md"
+run "$h" "$h/bin:$BASE_PATH"
+expect "unmanaged Factory name collision stops install" rc_is 1
+expect "collision identifies the skill" out_has "$factory/full-send"
+expect "personal skill survives" grep -qx personal "$factory/full-send/SKILL.md"
+expect "collision stops before syncing any target" test ! -e "$h/.claude/skills"
+expect "collision leaves T3 unchanged" t3_query "$h" 'd == {}'
+mv "$factory/full-send" "$h/personal" || exit 1
+run "$h" "$h/bin:$BASE_PATH"
+expect "install succeeds after moving personal skill" rc_is 0
+echo "edited" >> "$factory/full-send/SKILL.md"
+mv "$factory/sol-loop" "$h/missing" || exit 1
+run "$h" "$h/bin:$BASE_PATH" --check
+expect "Factory drift fails check" rc_is 1
+expect "check reports edited Factory skill" out_has "DIFFERS: $factory/full-send"
+expect "check reports missing Factory skill" out_has "MISSING: $factory/sol-loop"
+run "$h" "$h/bin:$BASE_PATH" --skip-droid --check
+expect "skip check ignores Factory drift" rc_is 0
+run "$h" "$h/bin:$BASE_PATH" --skip-droid
+expect "skip install leaves Factory edits untouched" grep -qx edited "$factory/full-send/SKILL.md"
+expect "skip install leaves missing Factory skill alone" test ! -e "$factory/sol-loop"
+run "$h" "$h/bin:$BASE_PATH"
+expect "normal install repairs Factory drift" rc_is 0
+expect "unrelated Factory skills survive" test -d "$factory/unrelated"
+run "$h" "$h/bin:$BASE_PATH" --check
+expect "Factory check passes after repair" rc_is 0
+mv "$factory/full-send" "$h/managed" || exit 1
+ln -s "$h/personal" "$factory/full-send" || exit 1
+run "$h" "$h/bin:$BASE_PATH"
+expect "Factory refuses a symlink replacing a managed skill" rc_is 1
+expect "Factory leaves the symlink intact" test -L "$factory/full-send"
+
+# 9. Install a disposable source tree, then retire one skill across all four
+# harnesses. Only unchanged copies should disappear.
 h="$(new_home)"
 mkdir -p "$WORK/repo/skills" || exit 1
 cp "$INSTALL" "$WORK/repo/install.sh" || exit 1
 cp -R "$REPO_ROOT/skills/sol-loop" "$WORK/repo/skills/" || exit 1
 cp -R "$REPO_ROOT/skills/council" "$WORK/repo/skills/retired-skill" || exit 1
+cp -R "$REPO_ROOT/skills/full-stop" "$WORK/repo/skills/retired-edited" || exit 1
 INSTALL="$WORK/repo/install.sh"
-run "$h" "$BASE_PATH" --skip-droid
+with_droid "$h"
+run "$h" "$h/bin:$BASE_PATH"
 expect "fixture installed before retirement" rc_is 0
+factory="$h/.factory/skills"
 claude="$h/.claude/skills"
 codex="$h/.codex/skills"
 gemini="$h/.gemini/config/skills"
 mv "$WORK/repo/skills/retired-skill" "$WORK/retired-skill" || exit 1
+mv "$WORK/repo/skills/retired-edited" "$WORK/retired-edited" || exit 1
+echo "personal" >> "$factory/retired-edited/SKILL.md"
 echo "local edit" >> "$codex/retired-skill/SKILL.md"
 echo "local notes" > "$gemini/retired-skill/notes.txt"
 mkdir -p "$claude/someone-elses-skill" "$claude/legacy-skill"
 echo "legacy-skill" >> "$claude/.dstack-manifest"
 cp "$claude/.dstack-manifest" "$h/original-manifest"
 echo "edited" >> "$h/.claude/skills/sol-loop/SKILL.md"
-with_droid "$h"
 with_t3 "$h" '{bad json'
 run "$h" "$h/bin:$BASE_PATH"
 expect "invalid settings prevent pruning" test -d "$claude/retired-skill"
@@ -195,8 +244,14 @@ expect "install warns about an unverifiable retired skill" out_has "WARNING: Kep
 expect "install keeps other tools' skills" test -d "$h/.claude/skills/someone-elses-skill"
 run "$h" "$BASE_PATH" --check --skip-droid
 expect "--check ignores preserved copies after re-install" rc_is 0
+expect "skip install does not prune Factory" test -d "$factory/retired-skill"
+with_t3 "$h" '{}'
+run "$h" "$h/bin:$BASE_PATH"
+expect "retired Factory skill pruned on normal install" test ! -e "$factory/retired-skill"
+expect "modified retired Factory skill preserved" grep -qx personal "$factory/retired-edited/SKILL.md"
+expect "Factory pruning succeeds" rc_is 0
 
-# 9. Bad arguments.
+# 10. Bad arguments.
 run "$(new_home)" "$BASE_PATH" --nope
 expect "unknown flag exits 2" rc_is 2
 

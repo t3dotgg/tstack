@@ -16,6 +16,7 @@ MANIFEST_NAME=".dstack-manifest"
 
 T3_SETTINGS="$HOME/.t3/userdata/settings.json"
 FACTORY_SETTINGS="$HOME/.factory/settings.json"
+FACTORY_SKILLS="$HOME/.factory/skills"
 
 CHECK_ONLY=0
 SKIP_DROID=0
@@ -237,10 +238,33 @@ for skill_dir in "$SRC_DIR"/*/; do
   skill_names+=("$(basename "$skill_dir")")
 done
 
+# Factory can already contain personal or imported skills. Only replace
+# directories recorded by this installer, even when adding a skill later.
+check_factory_paths() {
+  local manifest="$FACTORY_SKILLS/$MANIFEST_NAME" name dst
+  if [[ -L "$manifest" || ( -e "$manifest" && ! -f "$manifest" ) ]]; then
+    echo "ERROR: Expected a regular file at $manifest. Move it aside or use --skip-droid." >&2
+    return 1
+  fi
+  for name in "${skill_names[@]}"; do
+    dst="$FACTORY_SKILLS/$name"
+    [[ -e "$dst" || -L "$dst" ]] || continue
+    if [[ -d "$dst" && ! -L "$dst" && -f "$manifest" ]] &&
+       cut -f1 "$manifest" | grep -Fx -- "$name" >/dev/null; then
+      continue
+    fi
+    echo "ERROR: Refusing to replace unmanaged Factory skill at $dst." >&2
+    echo "Move it aside or rename it before installing, or use --skip-droid." >&2
+    return 1
+  done
+}
+
 # Detect invalid settings before copying or pruning any skills. In check mode
 # continue after errors so drift in the installed copies is reported too.
 droid_failed=0
 if [[ "$SKIP_DROID" -eq 0 ]]; then
+  check_factory_paths || exit 1
+  TARGETS+=("$FACTORY_SKILLS")
   if ! check_droid_prereqs || ! configure_t3_droid; then
     if [[ "$CHECK_ONLY" -eq 0 ]]; then
       echo "Nothing was installed. Complete the setup above and re-run ./install.sh," >&2

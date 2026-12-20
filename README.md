@@ -1,7 +1,7 @@
 # dstack
 
 Personal agent skills forked from [tstack](https://github.com/t3dotgg/tstack).
-They work in Claude Code, Codex, and Gemini / Antigravity. Some use
+They work in Claude Code, Codex, Gemini / Antigravity, and Factory Droid. Some use
 [T3 Code](https://github.com/pingdotgg/t3code) features when available and fall
 back to native tools otherwise.
 
@@ -40,14 +40,20 @@ Some skills call others. Install the ones they need too:
 ```bash
 git clone git@github.com:ddv1982/dstack.git
 cd dstack
-./install.sh               # checks Factory Droid, configures T3 Code, syncs all skills
-./install.sh --check       # verifies installed skills and Factory Droid setup
-./install.sh --skip-droid  # syncs skills only, without Factory Droid
+./install.sh                       # sync all four targets and configure Droid ACP in T3 Code
+./install.sh --check               # verify all four targets and Droid setup
+./install.sh --skip-droid          # sync only Claude Code, Codex, and Gemini
+./install.sh --check --skip-droid  # verify only those three targets
 ```
 
 `./install.sh` checks Factory Droid and configures its ACP provider if T3 Code
 settings exist. Restart T3 Code if the provider changed. Missing prerequisites
 or invalid T3 settings stop the install before any skills are copied or removed.
+With `--skip-droid`, the installer leaves Factory skills and T3 settings alone.
+
+Factory skills live in `~/.factory/skills/`. If an existing skill there shares
+a name with a dstack skill and is absent from the dstack manifest, the installer
+stops before making changes. Move or rename that skill before retrying.
 
 The installer replaces active skills with the copies in this repo. It records
 a checksum per skill in each harness's `.dstack-manifest`. When a skill is
@@ -56,12 +62,15 @@ It warns and leaves modified or unverifiable copies in place for manual review,
 then stops tracking them. This includes retired skills from older manifests
 that recorded only names. Use `--check` to preview drift without making changes.
 
-Or copy manually:
+For a manual install, copy the skills to the desired directories. Use
+`./install.sh` for ongoing sync. Move manual Factory copies aside before
+switching to the installer.
 
 ```bash
 cp -R skills/* ~/.claude/skills/          # Claude Code
 cp -R skills/* ~/.codex/skills/           # Codex
 cp -R skills/* ~/.gemini/config/skills/   # Gemini / Antigravity
+cp -R skills/* ~/.factory/skills/         # Factory Droid
 ```
 
 ## Requirements
@@ -70,9 +79,16 @@ cp -R skills/* ~/.gemini/config/skills/   # Gemini / Antigravity
 - `python3` for Factory Droid setup, automatic pruning, and `babysit-pr`'s
   `pr-wait` script. Without Python, `--skip-droid` still copies skills.
 - The default install requires the [Factory Droid](https://factory.ai) CLI
-  with your ChatGPT/Codex subscription connected. Use `--skip-droid` to skip
-  that check and ACP setup.
+  with your ChatGPT/Codex subscription connected.
 - T3 Code is optional. Outside T3 Code, skills use native subagents.
+
+## Using Factory Droid
+
+Start a fresh T3 Code chat with Factory Droid selected and ask for a skill by
+name, such as `full-stop`. Droid loads the skill from its personal skills
+directory. The chat uses T3 Code's orchestration tools for delegation when
+available. In the standalone Droid CLI, use `/skills` to check discovery.
+Multi-model workflows require access to the selected models in that session.
 
 In T3 Code, the skills prefer Factory Droid ACP (`custom:chatgpt/<slug>`)
 even when the parent runs on Codex. The harness can require native delegation.
@@ -93,7 +109,7 @@ next upstream merge is mechanical.
 
 | Skill | What differs from tstack |
 |---|---|
-| `openai-droid` | dstack only. |
+| `openai-droid` | dstack only. Prefers the ChatGPT route through Factory ACP and keeps other providers visible for mixed-model workflows. |
 | `sol-loop` | Pins the OpenAI reviewer at `medium` effort, routes via `openai-droid`, adds a `sol-loop` trigger alias, starts a fresh `delegate_task` per round, retries a failed review once, stops on scope drift, and records verified effort. |
 | `council` | Shares the default OpenAI reviewer with `sol-loop`, routes via `openai-droid`, uses neutral briefs and read-only delegates, retries once on timeout, and caps reviews at three rounds by default. |
 | `full-send` | Adds a `full-send` trigger alias, uses `openai-droid`, bundles Dependabot updates, handles post-merge cleanup, and checks for stalled Codex reviews after 10 minutes. |
