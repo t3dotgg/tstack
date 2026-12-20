@@ -5,49 +5,67 @@ description: Trigger this if the user says 'full stop' or 'full-stop', even as a
 
 # Full Stop
 
-Do the same work as `full-send`, but stop with the PR ready for the user to
-merge. Never merge it.
+Complete the task end-to-end until the PR is ready for the user to merge. Never
+merge it.
 
-Read [full-send](../full-send/SKILL.md) and follow its workflow, testing
-permission, proof rules, review, and babysitting steps. An explicit "full stop"
-request authorizes all of that — including direct use of the test methods Proof
-needs even when a project file says to ask first — without a separate "full
-send" request. Its merge and post-merge cleanup permissions do not apply; the
-overrides below take precedence.
+## Permissions and guardrails
 
-## No merging
+- You may commit, push, rebase, and `--force-with-lease` on this task's branch.
+- You may run direct proof and tests without asking first (browser, device,
+  app, dev server), overriding ask-first test rules.
+- **Never merge**, enable auto-merge, enter a merge queue, push to the default
+  branch, bypass branch protection, or delegate merging. Disable existing
+  auto-merge and remove the PR from any merge queue before starting and before
+  each push (report any changes, or report a blocker if you cannot prevent
+  automatic merging).
+- If you include compatible Dependabot updates (per `full-send`), leave the
+  superseded Dependabot PRs open and their head branches intact (since this PR
+  is not merged yet) and list them in the handoff for post-merge cleanup.
 
-You may commit, push, rebase, fix conflicts, and use `--force-with-lease` on
-this task's branch. Never merge, enable auto-merge, enter a merge queue, push
-to the default branch, bypass branch protection, or delegate those actions.
+## Steps
 
-If a PR already exists, disable existing auto-merge and remove it from any
-merge queue before work begins, and check again before each push. Report any
-changes you make. If you cannot prevent automatic merging, report the blocker
-before proceeding.
+1. **Finish the change:** Create a branch if on the default branch. Make the
+   smallest change that solves the goal. Check open Dependabot PRs for
+   compatible updates to bundle.
+2. **Prove it:** Verify every change directly (repro before/after, repo checks,
+   or running the app for UI/runtime work). Delete temporary repro tests unless
+   they clear the repo's testing bar.
+3. **Open the PR:** Rebase onto the latest default branch (re-prove if
+   meaningful conflicts were resolved) and open a real PR (not a draft) with a
+   short problem/fix summary, a Verification note (`Tests kept: none` is fine),
+   and your model/harness blurb. Attach screenshots when they help and you have
+   a way to upload them.
+4. **Babysit to ready:** Once the PR is filed, use `babysit-pr`
+   (`watch_pull_request` in T3 Code) to monitor CI and review bots. Prove any
+   fixes before pushing.
+5. **Stop at the gate:** Fetch the target branch and confirm on live GitHub
+   that the PR is open, up to date with the base branch, mergeable, not
+   draft/`WIP:`, auto-merge is off, required checks are green, and review
+   bots/human requests are resolved (applying `full-send`'s *Stalled Codex
+   review* rule if Codex stalls ≥10 minutes). If someone else already merged
+   it, report that instead. Stop watching (`unwatch_pull_request` in T3 Code)
+   and hand off.
 
-If you include compatible Dependabot updates per `full-send`, leave the
-superseded Dependabot PRs open and their head branches intact (since this PR is
-not merged yet) and list them in the handoff for post-merge cleanup.
+## WIP on pushback
 
-## Stop at the gate
+If the PR is open and the user pushes back in any way (disagrees, asks for
+changes, flags an issue, or questions the diff), mark it WIP immediately before
+investigating, editing, or replying:
 
-Use `full-send`'s merge gate (including its *Stalled Codex review* rule) as the
-readiness check, and replace its merge and final report steps with a handoff.
-Proof and `sol-loop` review must cover the final diff; recheck behavior changes
-and meaningful conflict fixes before handoff.
+1. Convert to draft (`gh pr ready --undo`) and prefix the title with `WIP:`.
+   (If you cannot convert to draft, still add `WIP:`, disable auto-merge, and
+   warn the user that the PR is still mergeable.)
+2. Confirm auto-merge is off and not in a merge queue. (If already merged or
+   closed, stop and report immediately.)
+3. Report when marking WIP or ready again. Keep draft + `WIP:` while iterating
+   or if handing back unresolved. Once resolved and pushed, remove `WIP:` and
+   mark ready (`gh pr ready`) so CI and bots run before stopping at the gate.
 
-Fetch the target branch and verify the live PR's head, base, checks, reviews,
-and mergeability. Confirm it is open, not a draft, and not set to merge without
-the user. If someone else already merged it, report that instead.
+## Handoff and blockers
 
-- **Ready to merge:** the merge gate passes. Leave the PR open and unmerged.
-- **Waiting for required approval:** only human approval remains. Confirm that
-  this is the actual blocker.
-- **Blocked:** explain what prevents readiness, what you tried, and what is
-  needed. Follow `full-send`'s rules for asking the user.
-
-In T3 Code, call `unwatch_pull_request` before the handoff or a question.
-Report the PR link, final head, verdict, proof, reviewer outcome, decisions
-made for the user, any included Dependabot PRs to clean up after merge, and
-remaining risks. Explicitly state whether the PR is still open and unmerged.
+Report: PR link, head SHA, readiness state (ready / waiting on human approval /
+blocked), proof, review outcome, decisions made for the user, any included
+Dependabot PRs to clean up after merge, risks, and explicit confirmation that
+the PR is open, unmerged, and whether it is draft/WIP. If blocked (cannot
+prove, ambiguous goal, obsolete PR, or out-of-scope action), stop watching and
+ask the user with the question tool (recommendation first).

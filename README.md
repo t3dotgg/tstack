@@ -9,8 +9,8 @@ back to native tools otherwise.
 
 | Skill | Say | What it does |
 |---|---|---|
-| `full-send` | "full send" | Takes a change to a merged PR unattended: proves it, reviews it with `sol-loop`, files it, babysits it, and merges it. |
-| `full-stop` | "full stop" | Same as `full-send`, but stops when the PR is ready for you to merge. |
+| `full-send` | "full send" | Takes a change to a merged PR unattended: proves it, opens the PR, babysits it, and merges it. |
+| `full-stop` | "full stop" | Takes a change to a merge-ready PR without merging it, and marks it WIP on user pushback. |
 | `council` | "council" | Gets review from three models across three providers (pinning OpenAI to GPT Sol 6.1) in a bounded loop. |
 | `sol-loop` | "sol loop" | Reviews a change with GPT Sol 6.1 in a bounded loop until both agents agree. |
 | `file-pr` | "file a PR" | Files a concise PR that leads with the problem and verification proof, not an implementation inventory. |
@@ -22,8 +22,8 @@ back to native tools otherwise.
 
 Some skills call others. Install the ones they need too:
 
-- `full-send` uses `sol-loop`, `file-pr`, and `babysit-pr`.
-- `full-stop` uses `full-send`.
+- `full-send` uses `babysit-pr` (and `sol-loop` if Codex review stalls).
+- `full-stop` uses `babysit-pr` (and `full-send`'s Dependabot and stalled Codex rules).
 - `takeover` uses `modernize`, `file-pr`, `babysit-pr`, and `leaving-pr-comments`.
 - `file-pr`, `babysit-pr`, `modernize`, and `catch-up` use `leaving-pr-comments`.
 
