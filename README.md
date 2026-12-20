@@ -67,7 +67,7 @@ checksum. Modified or unverifiable copies stay in place. Without Python,
 In a new Factory chat, try `/council`. In the standalone CLI, use `/skills`
 to check discovery.
 
-For `$` autocomplete, **quit T3 Code** and run these commands from a trusted checkout:
+For `$` and `/` autocomplete, **quit T3 Code** and run these commands from a trusted checkout:
 
 ```bash
 ./install.sh --droid-bridge
@@ -78,9 +78,10 @@ Restart T3 and open a Factory chat.
 
 - **Skills:** type `$cou` to find `$council`. `/council` and `/skill:council`
   also work. Use backticks for literal mentions.
-- **Slash commands:** the bridge keeps the commands Droid advertises over
-  ACP. It doesn't add `/compress` or `/compact`. Droid handles automatic
-  compression. For manual compression, use `/compress` in the standalone CLI.
+- **Slash commands:** type `/` to find native commands, custom commands,
+  and terminal shortcuts. Suggestions labeled **Droid CLI only** belong in
+  the standalone CLI. `/compress` is an alias for `/compact` there, not a way
+  to compress a T3 chat. Droid still handles automatic compression.
 - **Disable:** quit T3, run `./install.sh --no-droid-bridge`, then restart T3.
 
 <details>
@@ -93,10 +94,17 @@ keeps your choice. Restart T3 after updates. If you move the checkout,
 quit T3 and rerun `./install.sh --droid-bridge` from the new location.
 
 Only advertised lowercase skill names with a matching `SKILL.md` in
-`~/.factory/skills` or the launch directory's `.factory/skills` get `$`
+`~/.factory/skills` or the session's `.factory/skills` get `$`
 aliases. Use standalone mentions. On discovery timeout, retry or type
-`/name`. Custom commands take precedence over same-named skills and may
-not appear in the picker.
+`/name`.
+
+Native ACP entries win. The bridge also lists nested Markdown and shebang
+files in `.factory/commands` under your home, session directory and Git root.
+Discovery never runs scripts. Project commands override personal ones.
+The remaining suggestions come from Droid 1.38.0's interactive menu, which
+may differ from your version. T3 reserves `/compact`, so a custom file
+cannot enable it. CLI-only requests reaching the bridge return a hint
+instead of going to the model.
 
 </details>
 

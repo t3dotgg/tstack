@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Expose Droid's ACP skill commands to T3 Code's dollar picker."""
+"""Expose Droid skills and slash command suggestions to T3 Code over ACP."""
 
 from functools import lru_cache
 import json
@@ -16,8 +16,116 @@ import time
 
 
 DISCOVERY_TIMEOUT = 5
+# Interactive commands and aliases absent from Droid 1.38.0's ACP catalog.
+# These are suggestions, not a declaration that ACP can run terminal actions.
+CLI_1_38_0 = {
+    "account": "Open account settings",
+    "agent-effectiveness-report": "Report on agent usage",
+    "archive": "Archive this session",
+    "automations": "Manage automations",
+    "billing": "Open billing settings",
+    "btw": "Ask a side question",
+    "bug": "Report a bug",
+    "cd": "Alias for /cwd",
+    "clear": "Clear conversation context",
+    "commands": "Manage custom commands",
+    "compact": "Compact this session in place",
+    "compress": "Alias for /compact",
+    "connectors": "Manage connectors",
+    "context": "Inspect context usage",
+    "copy": "Copy messages or session ID",
+    "create-skill": "Create a skill from this session",
+    "cwd": "Change working directory",
+    "diagnostics": "Check configuration",
+    "droids": "Manage custom Droids",
+    "exit": "Alias for /quit",
+    "fast": "Toggle fast mode",
+    "favorite": "Pin this session",
+    "fork": "Fork this session",
+    "handoff": "Hand off the conversation",
+    "help": "List commands",
+    "hooks": "Manage hooks",
+    "ide": "Configure IDE integrations",
+    "install-slack-app": "Connect Slack",
+    "language": "Change the interface language",
+    "limits": "Manage usage limits",
+    "login": "Sign in",
+    "logout": "Sign out",
+    "mcp": "Manage MCP servers",
+    "model": "Change model",
+    "new": "Start a new session",
+    "pin": "Alias for /favorite",
+    "plugins": "Manage plugins",
+    "quit": "Exit Droid",
+    "readiness-fix": "Fix readiness findings",
+    "readiness-report": "Generate a readiness report",
+    "rename": "Rename this session",
+    "resume": "Alias for /sessions",
+    "rewind-conversation": "Undo recent changes",
+    "sessions": "List or resume sessions",
+    "settings": "Configure Droid",
+    "setup-incident-response": "Set up incident response",
+    "share": "Share this session",
+    "side": "Open a side conversation",
+    "skills": "Manage skills",
+    "stats": "Show usage statistics",
+    "status": "Show current configuration",
+    "statusline": "Configure the status line",
+    "terminal-setup": "Configure terminal shortcuts",
+    "themes": "Choose a theme",
+    "tree": "Browse session forks",
+    "vim": "Toggle Vim mode",
+}
+
+
+def command_dirs(cwd):
+    home = Path.home().resolve()
+    yield home / ".factory/commands", "Personal"
+    if cwd == home:
+        return
+    yield cwd / ".factory/commands", "Project"
+    if (cwd / ".git").exists():
+        return
+    for folder in cwd.parents:
+        if folder == home:
+            return
+        if (folder / ".git").exists():
+            yield folder / ".factory/commands", "Project"
+            return
+
+
+def command_names(root):
+    if root.is_symlink() or root.parent.is_symlink():
+        return
+    dirs = [root]
+    while dirs:
+        try:
+            entries = os.scandir(dirs.pop())
+        except OSError:
+            continue
+        with entries:
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        dirs.append(entry.path)
+                        continue
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    if not entry.name.lower().endswith(".md"):
+                        with open(entry.path, "rb", buffering=0) as stream:
+                            if stream.read(2) != b"#!":
+                                continue
+                except OSError:
+                    continue
+                stem = entry.name.rsplit(".", 1)[0].lower()
+                name = re.sub(r"[^a-z0-9_]+", "-", stem)
+                if 0 < len(name) <= 128:
+                    yield name
+
+
 # T3 accepts 128-character command IDs including the leading dollar.
 NAME = re.compile(r"[a-z][a-z0-9_-]{0,126}")
+FIRST_TOKEN = re.compile(r"\S+")
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 # Consume literal spans and shell lines before looking for mentions inside them.
 PROSE = re.compile(
@@ -29,19 +137,25 @@ PROSE = re.compile(
 )
 
 
-def rewrite(text, is_skill):
-    if "$" not in text and "/skill:" not in text:
-        return text
+def user_span(text):
     # T3 can wrap a first turn in instructions and send runtime context separately.
-    start, end = 0, len(text)
     if text.startswith(("<external_", "<runtime_info>", "<pull_request_linking>")):
-        return text
+        return 0, 0
     if text.startswith("<t3_code"):
         start = text.find("<user_request>")
         end = text.rfind("</user_request>")
         if start < 0 or end < start:
-            return text
-        start += len("<user_request>")
+            return 0, 0
+        return start + len("<user_request>"), end
+    return 0, len(text)
+
+
+def rewrite(text, is_skill):
+    if "$" not in text and "/skill:" not in text:
+        return text
+    start, end = user_span(text)
+    if start == end:
+        return text
 
     def replace(match):
         name = match["name"]
@@ -75,6 +189,15 @@ def rewrite(text, is_skill):
     return "".join(result) + text[end:]
 
 
+def slash_command(blocks):
+    for block in blocks:
+        text = block["text"]
+        start, end = user_span(text)
+        token = FIRST_TOKEN.search(text, start, end)
+        if token:
+            return token[0][1:].lower() if text[token.start()] == "/" else None
+
+
 def encode(message):
     return json.dumps(message, separators=(",", ":")).encode("ascii") + b"\n"
 
@@ -85,20 +208,42 @@ class Bridge:
         self.droid = droid
         self.catalogs = {}
         self.pending = {}
-        self.roots = [base / ".factory/skills" for base in (Path.home(), Path.cwd())]
+        self.opening = {}
+        self.early = {}
+        self.directories = {}
+        self.cwd = Path.cwd()
 
-    def is_skill(self, name):
-        return any((root / name / "SKILL.md").is_file() for root in self.roots)
+    def is_skill(self, session, name):
+        return any((root / ".factory/skills" / name / "SKILL.md").is_file()
+                   for root in (Path.home(), self.directories.get(session, self.cwd)))
 
-    def advertise(self, session, commands):
-        existing = {item["name"] for item in commands}
-        aliases = {}
+    def advertise(self, session, message):
+        commands = message["params"]["update"]["availableCommands"]
+        native = {}
         for item in commands:
+            native.setdefault(item["name"].strip().lower(), item)
+        commands[:] = native.values()
+        aliases = set()
+        for item in native.values():
             name = item["name"]
-            if NAME.fullmatch(name) and "$" + name not in existing and self.is_skill(name):
-                aliases[name] = {**item, "name": "$" + name}
-        self.catalogs[session] = set(aliases)
-        commands.extend(aliases.values())
+            if NAME.fullmatch(name) and "$" + name not in native and self.is_skill(session, name):
+                aliases.add(name)
+                commands.append({**item, "name": "$" + name})
+        cwd = self.directories.get(session, self.cwd)
+        custom = {name: f"{scope} Droid command"
+                  for root, scope in command_dirs(cwd) for name in command_names(root)}
+        # A non-native /compact would let T3 report a successful compression.
+        custom.pop("compact", None)
+        for name in sorted(custom.keys() - native.keys()):
+            commands.append({"name": name, "description": custom[name]})
+        cli_only = CLI_1_38_0.keys() - native.keys() - custom.keys()
+        for name in sorted(cli_only):
+            commands.append({"name": name, "description": "Droid CLI only: " + CLI_1_38_0[name]})
+        self.catalogs[session] = aliases, cli_only
+        self.client(encode(message))
+        waiting = self.pending.pop(session, None)
+        if waiting:
+            self.prompt(session, waiting[1])
 
     def reply(self, message, **fields):
         self.client(encode({"jsonrpc": "2.0", "id": message["id"], **fields}))
@@ -120,17 +265,19 @@ class Bridge:
 
     def prompt(self, session, message, original=None):
         blocks = [b for b in message["params"]["prompt"] if b["type"] == "text"]
-        names = self.catalogs.get(session)
+        names, cli_only = self.catalogs.get(session, (None, None))
+        command = slash_command(blocks)
         if names is None:
-            # Only defer possible local aliases. Never block cancellation, permission
-            # replies or other sessions on a late available_commands_update.
-            is_local = lru_cache()(self.is_skill)
-            if any(rewrite(b["text"], is_local) != b["text"] for b in blocks):
+            # Wait for native command precedence without delaying unrelated traffic.
+            is_local = lru_cache()(lambda name: self.is_skill(session, name))
+            if command in CLI_1_38_0 or any(rewrite(b["text"], is_local) != b["text"] for b in blocks):
                 if session in self.pending:
                     self.fail(message, "Droid command discovery in progress.")
                 else:
                     self.pending[session] = (time.monotonic() + DISCOVERY_TIMEOUT, message)
                 return
+        elif command in cli_only:
+            return self.fail(message, f"Run /{command} in the standalone Droid CLI, not in this ACP chat.")
         elif names:
             for block in blocks:
                 text = rewrite(block["text"], names.__contains__)
@@ -141,33 +288,53 @@ class Bridge:
 
     def forward(self, line, from_droid):
         output = self.client if from_droid else self.droid
-        if from_droid and b"available_commands_update" not in line:
+        if from_droid and b"available_commands_update" not in line and not self.opening:
             return output(line)
         try:
             message = json.loads(line)
         except ValueError:
             return output(line)
-        if not isinstance(message, dict) or not isinstance(message.get("params"), dict):
+        if not isinstance(message, dict):
             return output(line)
         method = message.get("method")
+        if from_droid and not method and message.get("id") in self.opening:
+            cwd = self.opening.pop(message["id"])
+            session = (message.get("result") or {}).get("sessionId")
+            output(line)
+            if session:
+                self.directories[session] = cwd
+                if session in self.early:
+                    self.advertise(session, self.early.pop(session))
+            if not self.opening:
+                for other, update in self.early.items():
+                    self.advertise(other, update)
+                self.early.clear()
+            return
+        if not isinstance(message.get("params"), dict):
+            return output(line)
         params = message["params"]
         session = params.get("sessionId")
+        if not from_droid and method in ("session/new", "session/fork") and "id" in message:
+            self.opening[message["id"]] = Path(params.get("cwd") or self.cwd).resolve()
         if not session:
             return output(line)
         if from_droid and method == "session/update":
             update = params.get("update") or {}
             if update.get("sessionUpdate") == "available_commands_update":
-                self.advertise(session, update["availableCommands"])
-                self.client(encode(message))
-                waiting = self.pending.pop(session, None)
-                if waiting:
-                    self.prompt(session, waiting[1])
-                return
+                # Only a new/fork reply can match a new session ID to its cwd.
+                if self.opening and session not in self.directories and session not in self.catalogs:
+                    self.early[session] = message
+                    return
+                return self.advertise(session, message)
         elif not from_droid and method == "session/prompt" and "id" in message:
             return self.prompt(session, message, line)
         elif not from_droid and method in ("session/cancel", "session/close", "session/load", "session/resume"):
             if method != "session/cancel":
                 self.catalogs.pop(session, None)
+                self.early.pop(session, None)
+                self.directories.pop(session, None)
+                if method != "session/close" and params.get("cwd"):
+                    self.directories[session] = Path(params["cwd"]).resolve()
             waiting = self.pending.pop(session, None)
             if waiting:
                 self.reply(waiting[1], result={"stopReason": "cancelled"})

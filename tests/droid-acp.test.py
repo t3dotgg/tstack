@@ -33,7 +33,7 @@ class BridgeTest(unittest.TestCase):
     def setUp(self):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
-        project = Path(home.name) / "project"
+        project = self.project = Path(home.name) / "project"
         project.mkdir()
         self.personal = Path(home.name) / ".factory/skills"
         self.install_skills(self.personal, ["one", "native"])
@@ -87,20 +87,102 @@ for line in sys.stdin:
         original = message["params"]["update"]["availableCommands"]
         items = self.send(message)["params"]["update"]["availableCommands"]
         self.assertEqual(items[:len(original)], original)
-        self.assertEqual(items[len(original):],
+        self.assertEqual([item for item in items[len(original):] if item["name"].startswith("$")],
                          [{"name": "$" + n, "description": n} for n in skills])
         self.assertEqual(self.send(prompt("a", "$native")), prompt("a", "$native"))
         literal = prompt("a", "echo $review\n$init = 1\nMention $review in this log")
         self.assertEqual(self.send(literal), literal)
 
-    def test_slash_commands_belong_to_droid(self):
-        for text in ("/compress", "/compact", "/compress keep next steps"):
+    def commands(self, session, *names):
+        items = self.send(catalog(session, *names))["params"]["update"]["availableCommands"]
+        result = {item["name"].lower(): item for item in items}
+        self.assertEqual(len(result), len(items))
+        return result
+
+    def test_cli_catalog_and_native_precedence(self):
+        items = self.commands("a")
+        self.assertEqual(len(items), 56)
+        for name in ("compress", "compact", "context", "model", "pin", "resume", "exit", "handoff"):
+            self.assertIn("CLI only", items[name]["description"])
+        self.assertIn("/compact", items["compress"]["description"])
+        items = self.commands("b", "compact", "Compress", "compress", "other")
+        self.assertEqual(items["compress"], {"name": "Compress", "description": "Compress"})
+        for text in ("/compress", "/compact keep next steps", "/other", "/unknown"):
+            self.assertEqual(self.send(prompt("b", text)), prompt("b", text))
+        for text in ("/compress", "/compact keep next steps", "/context"):
+            self.assertIn("Droid CLI", self.send(prompt("a", text))["error"]["message"])
+        for text in ("why /compact", "`/compress`", "/compactly", "/path/to/file"):
             self.assertEqual(self.send(prompt("a", text)), prompt("a", text))
-        for names in ((), ("compact", "compress", "other")):
-            message = catalog("a", *names)
-            self.assertEqual(self.send(message), message)
-            for text in ("/compress", "/compact", "/other"):
-                self.assertEqual(self.send(prompt("a", text)), prompt("a", text))
+
+    def test_early_cli_command_and_wrapped_prompt(self):
+        self.write(prompt("a", "/compact"))
+        self.send_catalog_after_prompt("a", "compact")
+        self.assertEqual(self.receive(), prompt("a", "/compact"))
+        wrapped = prompt("a", "<t3_code_instructions>rules</t3_code_instructions>\n"
+                         "<user_request>\n/compress keep the plan\n</user_request>",
+                         "<runtime_info>ignore</runtime_info>")
+        self.assertIn("Droid CLI", self.send(wrapped)["error"]["message"])
+
+    def test_custom_commands(self):
+        personal = self.personal.parent / "commands"
+        personal.mkdir()
+        (personal / "Personal.md").touch()
+        (personal / "Code Review.md").touch()
+        root = self.project / ".factory/commands/nested"
+        root.mkdir(parents=True)
+        (root / "Code Review.MD").touch()
+        (root / "A_b--C.py").write_text("#!/usr/bin/env python3\nraise SystemExit(1)\n")
+        (root / "ignore.txt").write_text("not a command")
+        (root / "other.md").touch()
+        (root / "compact.md").touch()
+        (root / "context.md").touch()
+        (root / "link.md").symlink_to(root / "ignore.txt")
+        os.mkfifo(root / "pipe")
+        items = self.commands("a", "other")
+        self.assertIn("Personal", items["personal"]["description"])
+        self.assertIn("Project", items["code-review"]["description"])
+        self.assertIn("a_b-c", items)
+        self.assertEqual(items["other"]["description"], "other")
+        self.assertIn("CLI only", items["compact"]["description"])
+        self.assertIn("Project", items["context"]["description"])
+        self.assertEqual(self.send(prompt("a", "/context")), prompt("a", "/context"))
+        self.assertTrue({"ignore", "pipe", "link", "$code-review"}.isdisjoint(items))
+        self.assertEqual(self.send(prompt("a", "/code-review args")), prompt("a", "/code-review args"))
+        (root / "Code Review.MD").unlink()
+        self.assertIn("Personal", self.commands("a")["code-review"]["description"])
+
+    def test_commands_use_session_directory(self):
+        repo = self.project.parent / "another"
+        (repo / ".git").mkdir(parents=True)
+        (repo / ".factory/commands").mkdir(parents=True)
+        (repo / ".factory/commands/local.md").touch()
+        sub = repo / "sub"
+        sub.mkdir()
+        self.send(request("session/new", cwd=str(sub), mcpServers=[]))
+        self.send({"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "a"}})
+        self.assertIn("local", self.commands("a"))
+        self.assertNotIn("local", self.commands("b"))
+        self.send(request("session/close", sessionId="a"))
+        self.assertNotIn("local", self.commands("a"))
+        self.send(request("session/resume", sessionId="a", cwd=str(sub), mcpServers=[]))
+        self.assertIn("local", self.commands("a"))
+
+    def test_catalog_before_session_reply(self):
+        other = self.project.parent / "other"
+        self.install_skills(other / ".factory/skills", ["three"])
+        self.send(request("session/new", cwd=str(other), mcpServers=[]))
+        fork = request("session/fork", sessionId="parent", cwd=str(self.project), mcpServers=[])
+        fork["id"] = 2
+        self.send(fork)
+        self.write(catalog("a", "two", "three"))
+        self.write(catalog("b", "two", "three"))
+        reply = {"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "a"}}
+        self.assertEqual(self.send(reply), reply)
+        items = self.receive()["params"]["update"]["availableCommands"]
+        self.assertEqual([c["name"] for c in items if c["name"].startswith("$")], ["$three"])
+        self.send({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "b"}})
+        items = self.receive()["params"]["update"]["availableCommands"]
+        self.assertEqual([c["name"] for c in items if c["name"].startswith("$")], ["$two"])
 
     def test_scoped_updates(self):
         self.send(catalog("a", "one"))
@@ -177,6 +259,9 @@ for line in sys.stdin:
 
     def test_user_text_only(self):
         self.send(catalog("a", "one", "two"))
+        repeated = "<t3_code_instructions>$one</t3_code_instructions><user_request>$one</user_request>"
+        self.assertEqual(self.send(prompt("a", repeated)),
+                         prompt("a", repeated.replace("<user_request>$one", "<user_request>/one")))
         envelope = ("<t3_code_instructions>\nkeep $one unchanged\n</t3_code_instructions>\n\n"
                     "<user_request>\nUse $one, then $two.\n</user_request>")
         message = prompt("a", "<external_note>keep $two here</external_note>", envelope,
