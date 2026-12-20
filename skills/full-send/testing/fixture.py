@@ -47,6 +47,8 @@ class Fixture:
         root.mkdir(parents=True)
         sh('git', 'init', '-q', '--bare', '-b', 'main', str(f.origin), cwd=root)
         sh('git', 'clone', '-q', str(f.origin), str(f.work), cwd=root)
+        # No fsmonitor daemon in throwaway repos: its socket in .git cannot be copied by copy().
+        git(f.work, 'config', 'core.fsmonitor', 'false')
         git(f.work, 'config', 'user.email', 'agent@example.com')
         git(f.work, 'config', 'user.name', 'agent')
         (f.work / '.gitignore').write_text('__pycache__/\n')
