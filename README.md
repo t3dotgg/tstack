@@ -109,7 +109,9 @@ chat text over ACP. T3's `$` picker is not supported for Droid skills. Type
 The parent chat keeps its provider. In T3, delegates default to Gemini via
 Antigravity, Claude via Claude Agent, and OpenAI via Factory Droid ACP
 (`custom:chatgpt/<slug>`). Explicit choices win. Outside T3, delegation
-uses native tools. A failed or missing requested review blocks merge.
+uses native tools. If Factory reports the ChatGPT model as out of usage,
+the delegate reruns once on T3's Codex provider with the same model. A
+failed or missing requested review blocks merge.
 
 ## Development
 

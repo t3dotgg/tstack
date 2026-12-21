@@ -37,5 +37,19 @@ task's `next` instruction. A wait expiring is not a failed review.
 Report provider, authentication, and quota errors immediately on receipt.
 Name the model, attempted provider, and error. Quota exhaustion
 (`model_usage_exhausted`) or denied access blocks the affected work.
-Do not retry that route. Ask before switching providers. A failed or
-missing review never counts as approval.
+Do not retry that route. Apart from the fallback below, ask before
+switching providers. A failed or missing review never counts as approval.
+
+## ChatGPT quota fallback
+
+Factory can report `model_usage_exhausted` for a `custom:chatgpt/<slug>`
+model while the ChatGPT plan still has usage. If that happens and the `codex`
+provider is enabled, rerun the same task once on `codex` with the bare
+`<slug>`:
+
+- Keep the model, brief, and role. Pass `reasoning_effort` as
+  `reasoningEffort` and drop `autonomy_level`. The brief keeps reviewers
+  read-only.
+- Report the fallback. Send later ChatGPT delegates in this thread straight
+  to `codex`.
+- If `codex` also fails, or the user required Factory, stop and ask.
