@@ -64,45 +64,42 @@ checksum. Modified or unverifiable copies stay in place. Without Python,
 
 ## Factory Droid in T3 Code
 
-In a new Factory chat, try `/council`. In the standalone CLI, use `/skills`
-to check discovery.
+Droid lists its skills as slash commands itself, so in a new Factory chat
+`/council` works with nothing extra. In the standalone CLI, use `/skills` to
+check discovery.
 
-For `$` and `/` autocomplete, **quit T3 Code** and run these commands from a trusted checkout:
+Droid also runs your custom commands from `.factory/commands` over ACP, but
+does not list them. To see them in T3's `/` autocomplete, **quit T3 Code**
+and run these commands from a trusted checkout:
 
 ```bash
 ./install.sh --droid-bridge
 ./install.sh --check --droid-bridge
 ```
 
-Restart T3 and open a Factory chat.
-
-- **Skills:** type `$cou` to find `$council`. `/council` and `/skill:council`
-  also work. Use backticks for literal mentions.
-- **Slash commands:** the bridge forwards them to Droid. **Droid CLI**
-  suggestions are terminal shortcuts, not guaranteed ACP actions. Droid
-  1.38.0 treats `/compress` as chat text over ACP, not manual compression.
-- **Disable:** quit T3, run `./install.sh --no-droid-bridge`, then restart T3.
+Restart T3 and open a Factory chat. To disable, quit T3, run
+`./install.sh --no-droid-bridge`, then restart T3.
 
 <details>
 <summary>Bridge behavior and troubleshooting</summary>
 
-The [bridge](scripts/droid-acp) handles provider traffic and runs `droid`
-from `PATH` or `~/.local/bin/droid` instead of T3's managed copy. Enabling or
-disabling it also syncs skills and respects other executable overrides. Normal sync
-keeps your choice. Restart T3 after updates. If you move the checkout,
-quit T3 and rerun `./install.sh --droid-bridge` from the new location.
+The [bridge](scripts/droid-acp) sits between T3 and `droid`, which it runs
+from `PATH` or `~/.local/bin/droid` instead of T3's managed copy. It only
+adds entries to Droid's command list. Prompts and all other traffic pass
+through unchanged. Enabling or disabling it also syncs skills and respects
+other executable overrides. Normal sync keeps your choice. Restart T3 after
+updates. If you move the checkout, quit T3 and rerun
+`./install.sh --droid-bridge` from the new location.
 
-Only advertised lowercase skill names with a matching `SKILL.md` in
-`~/.factory/skills` or the session's `.factory/skills` get `$`
-aliases. Use standalone mentions. On discovery timeout, retry or type
-`/name`.
+The bridge lists nested Markdown and shebang files in `.factory/commands`
+under your home, session directory and Git root. Discovery never runs
+scripts. Droid's own entries win, and project commands override personal
+ones. Only Droid itself can advertise `/compact`: T3 otherwise mistakes a
+normal reply for successful compression.
 
-Native ACP entries win. The bridge also lists nested Markdown and shebang
-files in `.factory/commands` under your home, session directory and Git root.
-Discovery never runs scripts. Project commands override personal ones.
-The remaining suggestions come from Droid 1.38.0's interactive menu, which
-may differ from your version. Only Droid itself can advertise `/compact`:
-T3 otherwise mistakes a normal reply for successful compression.
+Droid's terminal-only commands, such as `/compress`, `/context` and `/model`,
+are not listed: Droid 1.38.0 treats them as chat text over ACP. T3's `$`
+picker is not supported for Droid skills. Type `/name`.
 
 </details>
 
