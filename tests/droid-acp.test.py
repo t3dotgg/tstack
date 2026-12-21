@@ -85,6 +85,12 @@ for line in sys.stdin:
 
     def test_native_catalog_is_kept(self):
         message = catalog("a", "council", "Review", "review", "other:command")
+        items = self.send(message)["params"]["update"]["availableCommands"]
+        native = message["params"]["update"]["availableCommands"]
+        self.assertEqual(items[:-1], native)
+        self.assertEqual(items[-1]["name"], "compress")
+        self.assertIn("CLI", items[-1]["description"])
+        message = catalog("b", "Compress")
         self.assertEqual(self.send(message), message)
 
     def test_custom_commands(self):
@@ -101,14 +107,14 @@ for line in sys.stdin:
         (root / "link.md").symlink_to(root / "ignore.txt")
         os.mkfifo(root / "pipe")
         items = self.commands("a", "Other")
-        self.assertEqual(list(items), ["Other", "a_b-c", "code-review", "context", "personal"])
+        self.assertEqual(list(items), ["Other", "a_b-c", "code-review", "context", "personal", "compress"])
         self.assertIn("Personal", items["personal"]["description"])
         self.assertIn("Project", items["code-review"]["description"])
         self.assertEqual(items["Other"]["description"], "Other")
         (root / "Code Review.MD").unlink()
         self.assertIn("Personal", self.commands("a")["code-review"]["description"])
         self.assertEqual(list(self.commands("b", "compact")),
-                         ["compact", "a_b-c", "code-review", "context", "other", "personal"])
+                         ["compact", "a_b-c", "code-review", "context", "other", "personal", "compress"])
 
     def test_commands_use_session_directory(self):
         repo = self.project.parent / "another"
@@ -138,17 +144,18 @@ for line in sys.stdin:
         reply = {"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "a"}}
         self.assertEqual(self.send(reply), reply)
         items = self.receive()["params"]["update"]["availableCommands"]
-        self.assertEqual([c["name"] for c in items], ["three"])
+        self.assertEqual([c["name"] for c in items], ["three", "compress"])
         self.send({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "b"}})
         items = self.receive()["params"]["update"]["availableCommands"]
-        self.assertEqual([c["name"] for c in items], ["two"])
+        self.assertEqual([c["name"] for c in items], ["two", "compress"])
 
     def test_failed_open_releases_held_catalog(self):
         self.send(request("session/new", cwd=str(self.project), mcpServers=[]))
         self.write(catalog("a", "one"))
         error = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "no"}}
         self.assertEqual(self.send(error), error)
-        self.assertEqual(self.receive(), catalog("a", "one"))
+        names = [c["name"] for c in self.receive()["params"]["update"]["availableCommands"]]
+        self.assertEqual(names, ["one", "compress"])
 
     def test_everything_else_passes_through_unchanged(self):
         self.add_command(self.personal, "one.md")

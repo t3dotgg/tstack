@@ -18,6 +18,10 @@ import sys
 import threading
 
 
+# Droid terminal commands to suggest even though Droid does not list them.
+TERMINAL = {"compress": "Droid CLI: compress the conversation"}
+
+
 def command_dirs(cwd):
     home = Path.home().resolve()
     yield home / ".factory/commands", "Personal"
@@ -86,6 +90,8 @@ class Bridge:
         custom.pop("compact", None)
         for name in sorted(custom.keys() - native):
             commands.append({"name": name, "description": custom[name]})
+        for name in sorted(TERMINAL.keys() - native - custom.keys()):
+            commands.append({"name": name, "description": TERMINAL[name]})
         self.client(encode(message))
 
     def forward(self, line, from_droid):

@@ -69,7 +69,7 @@ Droid lists its skills as slash commands itself, so in a new Factory chat
 check discovery.
 
 Droid also runs your custom commands from `.factory/commands` over ACP, but
-does not list them. To see them in T3's `/` autocomplete, **quit T3 Code**
+does not list them. To see them and `/compress` in T3's `/` autocomplete, **quit T3 Code**
 and run these commands from a trusted checkout:
 
 ```bash
@@ -97,9 +97,10 @@ scripts. Droid's own entries win, and project commands override personal
 ones. Only Droid itself can advertise `/compact`: T3 otherwise mistakes a
 normal reply for successful compression.
 
-Droid's terminal-only commands, such as `/compress`, `/context` and `/model`,
-are not listed: Droid 1.38.0 treats them as chat text over ACP. T3's `$`
-picker is not supported for Droid skills. Type `/name`.
+The bridge also lists `/compress`. Droid's other terminal-only commands,
+such as `/context` and `/model`, are not listed: Droid 1.38.0 treats them as
+chat text over ACP. T3's `$` picker is not supported for Droid skills. Type
+`/name`.
 
 </details>
 
