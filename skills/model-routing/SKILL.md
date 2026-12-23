@@ -28,6 +28,13 @@ the parent provider. A model name alone requests the default route below.
   use normal same-model delegation only when permitted. Report any fallback.
   Never substitute models or override a required provider.
 
+## Delegate briefs
+
+Applies both in and outside T3 Code: tell delegates to keep temporary files
+in one task folder, close browsers normally, and end with a list of what they
+left behind for [clean-up](../clean-up/SKILL.md). If a delegate fails or
+reports nothing, do not guess its paths.
+
 ## Delegate failures
 
 For a single required T3 reviewer, prefer `mode: "wait"` for the initial

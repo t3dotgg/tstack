@@ -47,6 +47,10 @@ permanent tests on narrow fixes or UI polish when proof is provided.
 - Fight scope creep: never add tests or helpers just to chase nits or higher
   scores. If the PR size starts to grow meaningfully from review changes, stop
   immediately and check with the user.
+- Once findings are settled and no reviewer is still running (an expired wait
+  does not mean stopped), run [clean-up](../clean-up/SKILL.md) on the
+  reviewers' scratch files. Keep them while the user decides on unresolved
+  disputes.
 
 ## Reporting
 

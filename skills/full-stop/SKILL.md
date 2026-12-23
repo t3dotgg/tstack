@@ -51,7 +51,10 @@ review immediately and treat it as a blocker.
    The stalled bot exception cannot waive this. If Codex stalls, follow the
    [Stalled Codex review](../full-send/SKILL.md#stalled-codex-review) rule
    to decide whether to hand off. If someone else already merged
-   it, report that instead. Stop watching (`unwatch_pull_request` in T3 Code)
+   it, report that instead. Before handing off, run
+   [clean-up](../clean-up/SKILL.md) only for scratch files that are no longer
+   needed — keep the PR's branch, worktree, and any proof or screenshots the
+   handoff references. Stop watching (`unwatch_pull_request` in T3 Code)
    and hand off.
 
 ## WIP on pushback

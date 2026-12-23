@@ -55,6 +55,8 @@ Intent: <1-2 sentences>
 Out of scope: <scope>
 Checks: <results; note missing or pre-failing>
 
+Keep temporary files in one task folder outside the repo. Close browsers normally.
+
 Read surrounding code. Find real bugs, broken callers, or mismatches with intent.
 Skip style unless it hides a bug. Favor the smallest change.
 Flag unneeded code, guards, or low-value tests (say whether to delete, trim, or fold).
@@ -64,6 +66,7 @@ Severity: blocker (intent is broken), should (real bug callers will hit), nit (e
 Reply format:
 VERDICT: APPROVE or CHANGES
 S1 [blocker|should|nit] <file>:<line> <issue>. Fix: <suggestion>
+LEFT: <paths, or none>
 ```
 
 ## 3. Handle findings
@@ -100,6 +103,10 @@ drift (decline as out of scope / follow-up) rather than extending the loop.
   follow-up rounds diverge onto unrelated code instead of closing open IDs, or
   the round limit ends. Summarize both sides in 2–3 lines each and let the user
   decide. Hitting the round limit is not approval.
+
+Once findings are settled and no reviewer is still running (an expired wait
+does not mean stopped), run [clean-up](../clean-up/SKILL.md) on the reviewers'
+scratch files. Keep them while the user decides if stuck.
 
 Do not push during the loop. Push after approval only if asked. When pushing to
 a PR, add above the model blurb:

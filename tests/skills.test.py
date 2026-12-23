@@ -1,9 +1,11 @@
-"""Check the review defaults and shared rules that must stay in sync."""
+"""Check skill metadata, README sync, review defaults, and cross-skill links."""
 
 import re
 from pathlib import Path
 
-skills = Path(__file__).resolve().parents[1] / "skills"
+root = Path(__file__).resolve().parents[1]
+skills = root / "skills"
+readme = (root / "README.md").read_text(encoding="utf-8")
 
 
 def read_skill(name):
@@ -37,9 +39,26 @@ for family, provider in (
     if family == "OpenAI" and rows[0][3].strip() != "`custom:chatgpt/<slug>`":
         raise SystemExit("OpenAI must use the ChatGPT subscription model ID")
 
+skill_dirs = sorted(p for p in skills.iterdir() if p.is_dir())
+for skill_dir in skill_dirs:
+    name = skill_dir.name
+    if not (skill_dir / "SKILL.md").is_file():
+        raise SystemExit(f"Missing skill: {name}/SKILL.md")
+    if not (skill_dir / "agents/openai.yaml").is_file():
+        raise SystemExit(f"Missing metadata: {name}/agents/openai.yaml")
+    if f"](skills/{name}/SKILL.md)" not in readme:
+        raise SystemExit(f"README.md: missing link to skills/{name}/SKILL.md")
+
+if not re.search(rf"\b{len(skill_dirs)} skills\b", readme):
+    raise SystemExit(f"README.md: expected '{len(skill_dirs)} skills' count")
+
 for name in ("full-send", "full-stop", "sol-loop", "council"):
     if "](../model-routing/SKILL.md)" not in read_skill(name):
         raise SystemExit(f"{name}: missing link to model-routing/SKILL.md")
+
+for name in ("full-send", "full-stop", "council", "sol-loop", "catch-up", "model-routing"):
+    if "](../clean-up/SKILL.md)" not in read_skill(name):
+        raise SystemExit(f"{name}: missing link to clean-up/SKILL.md")
 
 stop = read_skill("full-stop")
 send = read_skill("full-send")
@@ -50,4 +69,7 @@ for heading in ("Dependabot updates", "Stalled Codex review"):
     ):
         raise SystemExit(f"Missing full-stop link or full-send heading for {heading}")
 
-print(f"Review defaults agree on {sol}. Routing and full-stop references resolve.")
+print(
+    f"{len(skill_dirs)} skills match README. Review defaults agree on {sol}. "
+    "Cross-skill links resolve."
+)

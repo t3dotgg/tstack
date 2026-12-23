@@ -1,6 +1,6 @@
 # dstack
 
-11 skills for Claude Code, Codex, Gemini / Antigravity, and Factory Droid.
+12 skills for Claude Code, Codex, Gemini / Antigravity, and Factory Droid.
 Use them to review changes, take over work, and ship PRs. [T3 Code](https://github.com/pingdotgg/t3code)
 is optional.
 
@@ -58,6 +58,7 @@ checksum. Modified or unverifiable copies stay in place. Without Python,
 | [babysit a PR](skills/babysit-pr/SKILL.md) | Monitor CI and reviews, then fix real issues. |
 | [modernize](skills/modernize/SKILL.md) | Rebase an old PR and reassess it. |
 | [catch up](skills/catch-up/SKILL.md) | Resume an old thread or clean up obsolete work. |
+| [clean up](skills/clean-up/SKILL.md) | Reclaim disk space by removing temporary task files safely. |
 
 [GitHub comment formatting](skills/leaving-pr-comments/SKILL.md) and
 [model routing](skills/model-routing/SKILL.md) apply automatically.
@@ -124,7 +125,7 @@ python3 tests/skills.test.py
 <details>
 <summary>Differences from upstream tstack</summary>
 
-- dstack adds model routing, the installer, Droid bridge, tests, CI, and
+- dstack adds clean-up, model routing, the installer, Droid bridge, tests, CI, and
   `agents/openai.yaml` files.
 - `council` and `sol-loop` share a default OpenAI reviewer and retry transient
   failures once. Council uses read-only reviewers for up to three rounds by

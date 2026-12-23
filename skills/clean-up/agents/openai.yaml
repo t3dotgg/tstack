@@ -1,0 +1,4 @@
+interface:
+  display_name: "Clean Up"
+  short_description: "Safely remove temporary task files, extra checkouts, and processes"
+  default_prompt: "Use $clean-up to safely clean up temporary files and resources created by this task."

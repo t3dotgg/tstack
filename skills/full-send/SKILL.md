@@ -42,8 +42,13 @@ review immediately and treat it as a blocker.
 5. **Merge:** When the merge gate passes, merge via the repo's normal method
    (never `--admin`). If a merge queue or auto-merge is used, wait until GitHub
    shows the PR as merged, then complete any post-merge Dependabot cleanup.
-6. **Report:** Share the PR link, merge commit, proof, any Dependabot updates
-   included and cleaned up, and decisions made.
+6. **Clean up:** After GitHub confirms the merge, run
+   [clean-up](../clean-up/SKILL.md) for this task's temporary files, extra
+   checkouts, and processes (do not delete branches; keep this separate from
+   Dependabot *Post-merge cleanup*). If cleanup would need a question, leave
+   the item and list it.
+7. **Report:** Share the PR link, merge commit, proof, any Dependabot updates
+   included and cleaned up, cleanup results, and decisions made.
 
 ## Dependabot updates
 
