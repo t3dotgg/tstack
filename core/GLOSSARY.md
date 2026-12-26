@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: none
-- Depends on proposed ADRs: ADR-0006, ADR-0007, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0014, ADR-0015, ADR-0017, ADR-0018, ADR-0019, ADR-0020, ADR-0021, ADR-0023
+- Depends on proposed ADRs: ADR-0007, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0014, ADR-0015, ADR-0017, ADR-0018, ADR-0019, ADR-0020, ADR-0021, ADR-0023
 
 ## Purpose
 
@@ -58,8 +58,9 @@ The conventions of the core, including normative language, are defined in [core/
 | <a id="reference-standard"></a>Reference standard | manifest `reference_standards[]` | A baseline shipped inside a skill package as a default, versioned independently of the skill; it applies only when no installed profile provides a baseline for that contract type, and never above `recommendation`. | [SKILL-PACKAGE](SKILL-PACKAGE.md) |
 | <a id="item"></a>Item | (none) | One identifiable unit of knowledge inside a contract or baseline: a rule or a decision record. | [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) |
 | <a id="rule"></a>Rule | rule line | A normative statement written as one rule line in a document's `## Rules` section; rules are cumulative and are applied by judgment. | [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) |
-| <a id="rule-line"></a>Rule line | grammar in INFORMATION-CONTRACTS | A single-line top-level Markdown list item of the form `- [<item-id>] <KEYWORD>: <text>`; keyword `WITHDRAWN` marks a withdrawn rule. | [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) |
+| <a id="rule-line"></a>Rule line | grammar in INFORMATION-CONTRACTS | A Markdown list item in `## Rules` that starts with a label, `- [<item-id>] <KEYWORD>: <text>`, and can wrap over several lines; keyword `WITHDRAWN` marks a withdrawn rule. | [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) |
 | <a id="decision-record"></a>Decision record | kind `decision-record`; fenced block `patstack-decision` | A structured, attributable record of one choice, command or exception, keyed by topic, with status and provenance. | [DECISION-RECORDS](DECISION-RECORDS.md) |
+| <a id="guidance"></a>Guidance | plain list item in `## Rules` | Advice in a `## Rules` section, written without a label; the agent weighs it by judgment. It is not an item: it has no id and no force. | [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) |
 | <a id="item-id"></a>Item id | `item-id` | The identifier of an item, unique within its document and never reused, for example `REV-003` or `ADR-0008`. | [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) |
 | <a id="topic"></a>Topic | `topic` | A dotted key `<contract-type>.<subject>`, whose subject is one kebab-case segment, naming the question a choice or command record answers; reuse, conflict detection and drift operate on topics. Every topic a skill asks or resolves is declared in its manifest `topics[]`, singly or through a topic family, except reserved `task.` and `patstack.` topics. | [DECISION-RECORDS](DECISION-RECORDS.md) |
 | <a id="topic-declaration"></a>Topic declaration | manifest `topics[]` | A skill's statement of one topic it may ask or resolve: its `kind` (`topic-kind`) and, for choices, its option ids and values; the skill whose primary contract is the topic's type owns the declaration, and other skills copy it verbatim (PS-PKG-013). | [SKILL-PACKAGE](SKILL-PACKAGE.md) |
@@ -112,7 +113,7 @@ These terms describe the core documents themselves rather than a run.
 | <a id="verification-tag"></a>Verification tag | `[static]`, `[trace]`, `[judged]` | The markup stating how conformance to a requirement is decided; the values are listed under [Enumerations](#enum-verification-tag). | [README](README.md#verification-tags) |
 | <a id="proposed-marker"></a>Proposed marker | `(proposed: ADR-NNNN[, ADR-NNNN])` | The suffix of a requirement naming every proposed ADR whose decision would change it (PS-GEN-003). | [README](README.md#proposed-markers) |
 | <a id="status-block"></a>Status block | (document header) | The list of `Status`, `Normative`, `Core version`, `Requirement area` and `Depends on proposed ADRs` that starts every core document (PS-GEN-004). | [README](README.md#status-block) |
-| <a id="pat-stack-yaml-subset"></a>Pat Stack YAML subset | (none) | YAML 1.2 restricted to the core schema, without anchors, aliases, tags, merge keys or multi-document streams, with duplicate keys as errors and string mapping keys (proposed, ADR-0006). | [README](README.md#the-pat-stack-yaml-subset) |
+| <a id="pat-stack-yaml-subset"></a>Pat Stack YAML subset | (none) | YAML 1.2 restricted to the core schema, without anchors, aliases, tags, merge keys or multi-document streams, with duplicate keys as errors and string mapping keys (ADR-0006). | [README](README.md#the-pat-stack-yaml-subset) |
 | <a id="extension-key"></a>Extension key | key matching `^x-` | A key outside a schema's defined fields, allowed where the schema permits it, with no governance effect (PS-GEN-009, PS-GEN-013). | [README](README.md#types-closure-and-paths) |
 | <a id="architecture-decision-record"></a>Architecture decision record | ADR id `ADR-NNNN` | A decision about the framework itself, stored under `docs/adr/` with a standalone decision record as front matter (PS-GEN-012); approved only by a decision of the human maintainer. | [DECISION-RECORDS](DECISION-RECORDS.md), [docs/adr/README.md](../docs/adr/README.md) |
 | <a id="static-check"></a>Static check | `CHK-NNN` | A check decidable by conventional software from files at rest, without an LLM (PS-CNF-008). | [CONFORMANCE](CONFORMANCE.md) |
@@ -276,7 +277,7 @@ This document defines no requirements. The parity of its enumerations with `sche
 
 | ID | Title | Status |
 |---|---|---|
-| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
+| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Approved |
 | [ADR-0007](../docs/adr/0007-decision-record-placement.md) | Decision record placement | Proposed |
 | [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Approved |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed |

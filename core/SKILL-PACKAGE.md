@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: PS-PKG
-- Depends on proposed ADRs: ADR-0006, ADR-0009, ADR-0010, ADR-0013, ADR-0014, ADR-0015, ADR-0016, ADR-0017, ADR-0022
+- Depends on proposed ADRs: ADR-0009, ADR-0010, ADR-0013, ADR-0014, ADR-0015, ADR-0016, ADR-0017, ADR-0022
 
 ## Purpose
 
@@ -153,7 +153,7 @@ Rules that JSON Schema cannot express are static checks ([CONFORMANCE](CONFORMAN
 
 **PS-PKG-002** [static] The skill manifest MUST validate against `schemas/skill-manifest.schema.json`.
 
-**PS-PKG-004** [static] Every path in the skill manifest MUST be relative, MUST stay inside the package and MUST resolve to an existing file; every `steps` anchor MUST resolve to a heading of the named file by the heading slug rule of [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) section 2. (proposed: ADR-0006)
+**PS-PKG-004** [static] Every path in the skill manifest MUST be relative, MUST stay inside the package and MUST resolve to an existing file; every `steps` anchor MUST resolve to a heading of the named file by the heading slug rule of [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) section 2.
 
 ## 5. Lifecycle extensions
 
@@ -191,7 +191,7 @@ The filename of each declared information contract derives from its type (PS-CNT
 
 The primary contract entry names a template: an information contract with `status: proposed`, of the declared contract type, from which bootstrap builds the proposed primary contract (PS-BST-002). Its format, including placeholders and type-specific headings, is defined in [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) section 11. Every topic used by a record in the template is a declared topic (PS-PKG-013).
 
-**PS-PKG-005** [static] At most one entry of `contracts[]` MUST have `role: primary`; the primary entry MUST name a template that validates as an information contract with `status: proposed` and the declared contract type. (proposed: ADR-0006)
+**PS-PKG-005** [static] At most one entry of `contracts[]` MUST have `role: primary`; the primary entry MUST name a template that validates as an information contract with `status: proposed` and the declared contract type.
 
 ### 6.3 Topic declarations
 
@@ -219,7 +219,7 @@ A reference standard is a baseline shipped inside the skill package as a default
 - It applies only when no installed organization or team profile provides a baseline for its contract type (PS-KNR-012), and never above the authority the authority-by-source table gives it (PS-AUT-002). It never selects `policy-bootstrap` ([SKILL-CONTRACT](SKILL-CONTRACT.md) section 4).
 - A raw bootstrap proposal lists it in `baselines[]` with its own version (PS-BST-008), so a later release of the reference standard is reported as drift like any other baseline update.
 
-**PS-PKG-006** [static] Each reference standard MUST validate as a baseline whose `profile` equals the skill `id`, whose `contract` is a declared contract type, and which carries its own `version`. (proposed: ADR-0006)
+**PS-PKG-006** [static] Each reference standard MUST validate as a baseline whose `profile` equals the skill `id`, whose `contract` is a declared contract type, and which carries its own `version`.
 
 ## 7. Effects and tools
 
@@ -450,7 +450,7 @@ description: Evidence-based code review against the repository's review contract
 |---|---|---|
 | [ADR-0002](../docs/adr/0002-quarantine-tstack-prior-art.md) | Quarantine of tstack prior art | Approved |
 | [ADR-0003](../docs/adr/0003-specification-only-foundation.md) | Specification-only foundation | Approved |
-| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
+| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Approved |
 | [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Approved |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | Proposed |

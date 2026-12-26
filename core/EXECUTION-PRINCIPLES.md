@@ -146,7 +146,7 @@ An escalation is a sensitive operation (PS-AUT-012). It is requested in `execute
 
 **PS-EXE-007** [trace] The agent MUST perform `execute` using only resolved knowledge; when a decision is needed during `execute`, the run MUST re-enter `resolve`.
 
-The re-entry follows the stage grammar (PS-SKL-001): `execute`, then `resolve`, then `persist` (skipped when nothing is to be written), then `execute` again. Observed practice, a reference standard's recommendation and the agent's own preference are not resolutions unless the resolution algorithm makes them so ([KNOWLEDGE-RESOLUTION](KNOWLEDGE-RESOLUTION.md), PS-KNR-006). `execute` asks no `decision` or `information` question itself (PS-SKL-006); the only questions it asks are `approval` questions for commands and escalations.
+The re-entry follows the stage grammar (PS-SKL-001): `execute`, then `resolve`, then `persist` (skipped when nothing is to be written), then `execute` again. Observed practice, a reference standard's recommendation and the agent's own preference are not resolutions unless the resolution algorithm makes them so ([KNOWLEDGE-RESOLUTION](KNOWLEDGE-RESOLUTION.md), PS-KNR-006). Guidance (PS-CNT-052) informs how the work is done, not which decision applies, so it is weighed here and never stands in for a resolution. `execute` asks no `decision` or `information` question itself (PS-SKL-006); the only questions it asks are `approval` questions for commands and escalations.
 
 ## 9. Verification and evidence
 
@@ -169,7 +169,7 @@ Severity describes the impact of a finding on the acceptance of its subject (the
 
 **PS-EXE-009** [trace] A finding whose basis is an item MUST NOT have severity `blocking` unless the basis has binding authority (`mandatory`, `project` or `instruction`) and force `must`; a `domain` finding without a basis MUST NOT have severity `blocking`. (proposed: ADR-0010)
 
-So a reference standard's `must` item, an organization's `should` item and any team preference can each produce at most a `warning`, and so can the agent's own judgment when it traces to no item at all, however grave the skill's scale calls it. A gate that fails a change on a `blocking` finding therefore fails it only on policy a human approved. Severities of coded findings are fixed per code by their owning documents and enforced in the run report (PS-RPT-007); a skill maps its domain scale onto `blocking`, `warning` and `info`, and every domain finding follows this rule. A project that wants a stricter gate writes the criterion as a rule line with force `must`, which then becomes the finding's basis ([INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) section 13).
+So a reference standard's `must` item, an organization's `should` item and any team preference can each produce at most a `warning`, and so can guidance, or the agent's own judgment, when a finding traces to no item at all, however grave the skill's scale calls it. A gate that fails a change on a `blocking` finding therefore fails it only on policy a human approved. Severities of coded findings are fixed per code by their owning documents and enforced in the run report (PS-RPT-007); a skill maps its domain scale onto `blocking`, `warning` and `info`, and every domain finding follows this rule. A project that wants a stricter gate writes the criterion as a rule line with force `must`, which then becomes the finding's basis ([INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) section 13).
 
 ## 11. Success claims
 

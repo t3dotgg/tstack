@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: PS-KNR
-- Depends on proposed ADRs: ADR-0006, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0015, ADR-0016, ADR-0019, ADR-0020, ADR-0023, ADR-0024
+- Depends on proposed ADRs: ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0015, ADR-0016, ADR-0019, ADR-0020, ADR-0023, ADR-0024
 
 ## Purpose
 
@@ -47,7 +47,7 @@ It cites, and never restates:
 
 ## Conventions
 
-Keywords, requirement IDs, verification tags, proposed markers and data conventions follow [core/README.md](README.md#conventions). Core 0.1 is a draft: apart from what ADR-0008 decides about the skill manifest, every requirement below is a proposal, and its `(proposed: ...)` marker names the proposed ADRs whose decision would change it.
+Keywords, requirement IDs, verification tags, proposed markers and data conventions follow [core/README.md](README.md#conventions). Core 0.1 is a draft: apart from what ADR-0006 decides about document representation and ADR-0008 about the skill manifest, every requirement below is a proposal, and its `(proposed: ...)` marker names the proposed ADRs whose decision would change it.
 
 ## 1. The run context
 
@@ -175,7 +175,7 @@ Each discovery location expects one kind:
 
 A file read at a discovery location that carries no valid schema tag, or whose tag names a kind other than the location's, is not a Pat Stack document. Because it occupies a discovery location, it is still listed in `sources` with `valid: false` and reported as an `invalid-source` finding (section 7); its content counts only as observation. At the repository root, such a file at the primary contract's filename is an invalid primary contract for mode selection (PS-SKL-003), which `bootstrap` treats as input and never overwrites (PS-BST-003).
 
-*Informative.* A `REVIEW.md` written for another tool, without front matter, is the common case. ADR-0021 proposes sharing such filenames: the run reports the file as `syntax-invalid`, and bootstrap offers a diff that adds front matter and structure rather than replacing the file.
+*Informative.* A `REVIEW.md` written for another tool, without front matter, is the common case. ADR-0021 proposes sharing such filenames: the run reports the file as `syntax-invalid`, and bootstrap offers a diff that adds front matter and structure rather than replacing the file. Its plain bullets can move into `## Rules` unchanged, as guidance.
 
 ## 6. Trusted revision mechanics
 
@@ -205,9 +205,9 @@ A difference is a triple of path token, element and change. The comparison is ma
 |---|---|---|
 | Document | Path token | `added` (working tree only, or no trusted revision), `removed` (trusted revision only), `changed` (either version fails validation and the two versions differ) |
 | Front matter field | Top-level key | `added`, `removed`, `changed` (values differ by JSON deep equality) |
-| Rule | Item id | `added`, `removed`, `changed` (the rule line differs, keyword included) |
+| Rule | Item id | `added`, `removed`, `changed` (its keyword or its text differs; wrapping and list marker do not count, PS-CNT-013) |
 | Decision record | Item id | `added`, `removed`, `changed` (the parsed records differ by JSON deep equality) |
-| Section text | `##` heading text, or `(preamble)` for text before the first `##` heading | `changed` (text outside rule lines and decision blocks was added, removed or changed) |
+| Section text | `##` heading text, or `(preamble)` for text before the first `##` heading | `changed` (text outside rule lines and decision blocks, guidance included, was added, removed or changed) |
 
 A document added or removed as a whole is listed as one `document` difference, whatever it holds: after a first bootstrap, the whole new contract is one line, not one line per item. When both versions are valid, every other difference is listed at the finest element that contains it. When either version is invalid, the document is listed as one `document` difference, because its items cannot be extracted reliably.
 
@@ -232,7 +232,7 @@ Validation runs the steps below in order and stops at the first failure. The cod
 | 3 | The schema tag is present, matches a `schema-tag-*` pattern, and names the kind the location expects (section 5). | `schema-invalid` |
 | 4 | The tag's core version is compatible with the core in force (PS-PKG-008). | `version-incompatible` |
 | 5 | The front matter or manifest validates against the schema of its kind; the filename equals the upper-cased `contract` plus `.md`, and a baseline's `profile` equals its profile directory name, or the skill id for a reference standard (PS-CNT-002, PS-CNT-008). | `schema-invalid` |
-| 6 | The body follows the extraction grammar: headings, `patstack-decision` fences, rule lines (PS-CNT-004, PS-CNT-013). | `syntax-invalid` |
+| 6 | The body follows the extraction grammar: headings, `patstack-decision` fences, and no malformed rule label (PS-CNT-004, PS-CNT-013). | `syntax-invalid` |
 | 7 | Each `patstack-decision` block is one YAML-subset mapping, then validates as a decision record (PS-CNT-006, PS-DEC-001). | `yaml-invalid`, then `schema-invalid` |
 | 8a | Item ids are unique within the document across rules and records (PS-CNT-005). | `duplicate-id` |
 | 8b | At most one record per topic is `approved` and unexpired at the evaluation date (PS-DEC-005). | `duplicate-topic` |
@@ -251,7 +251,7 @@ This table is owned here. Every `invalid-source` finding has severity `warning` 
 |---|---|---|
 | `schema-invalid` | The schema tag is absent, malformed or of the wrong kind for its location, or the document, a record or the manifest fails its schema or a structural rule of its format (steps 3, 5, 7 and 8d). | `warning` |
 | `yaml-invalid` | Front matter, a manifest or a decision block is not a mapping in the Pat Stack YAML subset (steps 2 and 7). | `warning` |
-| `syntax-invalid` | The document violates the extraction grammar: encoding, front matter delimiters, line structure, fences or rule lines (steps 1 and 6). | `warning` |
+| `syntax-invalid` | The document violates the extraction grammar: encoding, front matter delimiters, fences or rule labels (steps 1 and 6). | `warning` |
 | `duplicate-id` | Two items in the document share an item id (step 8a). | `warning` |
 | `duplicate-topic` | More than one record for a topic is `approved` and unexpired (step 8b). | `warning` |
 | `unresolved-reference` | A supersession reference does not resolve within the document, or a settled supersession is not reciprocal (step 8c). | `warning` |
@@ -259,7 +259,7 @@ This table is owned here. Every `invalid-source` finding has severity `warning` 
 
 ### 7.3 Exclusion
 
-**PS-KNR-004** [trace] A source that fails validation MUST be excluded entirely, never partially applied, and reported as an `invalid-source` finding whose code is that of the first failing step of the validation order (section 7.1); its content counts only as observation. (proposed: ADR-0006)
+**PS-KNR-004** [trace] A source that fails validation MUST be excluded entirely, never partially applied, and reported as an `invalid-source` finding whose code is that of the first failing step of the validation order (section 7.1); its content counts only as observation.
 
 An excluded document provides nothing: it supplies no effective item, it does not count as a profile baseline for mode selection (PS-SKL-003) or for PS-KNR-012, and a `persist` write into it is refused (PS-DEC-012).
 
@@ -344,7 +344,7 @@ Topics with prefix `task.` take candidates only from task answers and task instr
 
 ### 10.2 Rules are cumulative
 
-Every effective rule applies at once, in addition to the resolved topics; a later rule never replaces an earlier one. Rules are applied by judgment in `execute` and `validate`. A rule that contradicts another rule, or a resolved record, is a conflict under PS-AUT-004, determined by judgment with a mechanical floor (the conflict finding cites both item references).
+Every effective rule applies at once, in addition to the resolved topics; a later rule never replaces an earlier one. Rules are applied by judgment in `execute` and `validate`. Guidance is not a rule: it is weighed, and yields to every effective item without a conflict (PS-CNT-052). A rule that contradicts another rule, or a resolved record, is a conflict under PS-AUT-004, determined by judgment with a mechanical floor (the conflict finding cites both item references).
 
 *Informative.* Because contradictions between rules can only be judged, a requirement that selects a value (a database, a command, a threshold) is better expressed as a `choice` or `command` record, so that its conflicts are detected mechanically ([INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md), rule lines).
 
@@ -529,7 +529,7 @@ The last row shows why profile maintainers benefit from running the static docum
 
 | ADR | Title | Status |
 |---|---|---|
-| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
+| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Approved |
 | [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Approved |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | Proposed |

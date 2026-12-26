@@ -2,16 +2,18 @@
 patstack: decision-record/0.1
 id: ADR-0006
 kind: choice
-status: proposed
-origin: drafted
+status: approved
+origin: asked
 title: Contract representation
 topic: patstack.contract-representation
 statement: >-
   Information contracts and baselines are Markdown documents with front matter
   in the Pat Stack YAML subset (YAML 1.2 core schema; no anchors, aliases,
-  tags, merge keys or multi-document streams; duplicate keys rejected), rule
-  lines using RFC 2119 keywords in a Rules section, and one exact extraction
-  grammar.
+  tags, merge keys or multi-document streams; duplicate keys rejected). In the
+  Rules section, a list item with an id and an RFC 2119 keyword is a rule and
+  a plain list item is guidance; list markers, nesting and line wrapping are
+  free, and a malformed label makes the document invalid. One extraction
+  grammar defines the reading.
 question: How are information contracts and baselines represented and parsed?
 options:
   - id: markdown-yaml-subset
@@ -45,13 +47,22 @@ rationale: >-
   One human-first file, mechanically extractable identity and rules, keywords
   people already know, and no new configuration language; the subset removes
   the YAML features that make two parsers disagree.
+selected: other
+other: >-
+  Option A, relaxed. Plain bullets are valid and count as guidance; an id and
+  a keyword are added only to a rule that has to be enforced, waived or
+  tracked; list markers and wrapped lines are free; a broken label is still
+  an error, never silently read as guidance.
+value: markdown-optional-labels
+approved_by: Patrick Chouinard
+approved_on: "2026-12-25"
 ---
 
 # ADR-0006: Contract representation
 
 ## Status
 
-Proposed on 2026-12-03. Drafted by an agent (`origin: drafted`); awaiting a decision by the maintainer ([process](README.md#process)).
+Approved on 2026-12-25 by Patrick Chouinard, with an option of the maintainer's choosing rather than the recommended one. Proposed on 2026-12-03 as an agent's draft; the maintainer answered its question, so the record carries `origin: asked` ([process](README.md#process)). Not superseded.
 
 ## Context
 
@@ -120,24 +131,34 @@ Option A. It keeps one human-first file per contract while making identity, rule
 
 ## Decision
 
-None yet. This section is completed by the maintainer when the ADR is decided.
+Decided by Patrick Chouinard on 2026-12-25: a relaxed form of option A (`selected: other`).
+
+- **Unchanged from option A:** one Markdown file per contract or baseline, front matter in the Pat Stack YAML subset, decision records in fenced blocks, one extraction grammar, and a document that is read completely or rejected.
+- **Plain bullets are valid.** A list item in `## Rules` without a label is guidance: the agent weighs it by judgment. A `## Rules` section holding only plain bullets is complete.
+- **Labels are opt-in.** An item id and a keyword are needed only for a rule that has to be enforced, waived, cited or tracked for drift.
+- **Formatting is free.** Any Markdown list marker, nesting and wrapped lines are accepted.
+- **Broken labels are errors.** An item that attempts a label and gets it wrong makes the document invalid; it is never downgraded to guidance.
+
+How the decision was reached: the maintainer first leaned towards option D, for two reasons. Plain Markdown stays readable by any agent whatever a vendor changes, and newer models do better with lighter instructions, because over-strict structure suppresses their ability to find novel solutions. Compatibility does not separate A from D, since both are Markdown with front matter. The second reason does count against option A's formatting strictness, while option D would have left no rule that exceptions, drift checks and findings could refer to, and no stated force. The relaxed form keeps option D's authoring experience by default and asks for structure only where it is used.
 
 ## Consequences
 
-- `core/INFORMATION-CONTRACTS.md` (area CNT) owns the document model, the extraction grammar, rule lines, item-id allocation and withdrawal, required headings and baseline format.
+- `core/INFORMATION-CONTRACTS.md` (area CNT) owns the document model, the extraction grammar, rule lines, guidance, item-id allocation and withdrawal, required headings and baseline format.
 - `core/README.md` (area GEN) owns the YAML subset and the data conventions.
 - `core/SKILL-PACKAGE.md` (area PKG) validates templates and reference standards against these formats.
 - `schemas/contract.schema.json` and `schemas/baseline.schema.json` validate front matter; fixtures pin YAML 1.2 results (unquoted dates and `no` are strings; an unquoted `1.0` is a number) and each grammar violation.
-- Requirements in BST, KNR and DRF that read or write these documents (bootstrap proposals, exclusion of invalid sources, baseline drift) also carry this ADR's proposed marker and are listed below.
-- Choosing option B, C or D would rewrite area CNT and most document fixtures; option E would change only PS-GEN-008 and the YAML fixtures.
+- Requirements in BST, KNR and DRF that read or write these documents (bootstrap proposals, exclusion of invalid sources, baseline drift) also depend on this decision and are listed below.
+- Guidance has no id and no force, so it cannot be enforced, waived, cited as the basis of a finding or tracked for drift. A project that needs any of these adds a label.
+- Option B, C or D would have rewritten area CNT and most document fixtures; option E would have changed only PS-GEN-008 and the YAML fixtures.
+- This decision settles the representation for the following requirements, which no longer carry a proposed marker naming this ADR. Those that also depend on another proposed ADR keep its marker:
+  - PS-GEN-008
+  - PS-PKG-004, PS-PKG-005, PS-PKG-006
+  - PS-CNT-001, PS-CNT-003, PS-CNT-004, PS-CNT-005, PS-CNT-007, PS-CNT-008, PS-CNT-009, PS-CNT-011, PS-CNT-012, PS-CNT-013, PS-CNT-014, PS-CNT-050, PS-CNT-051
+  - PS-KNR-004
+  - PS-BST-007, PS-BST-008, PS-BST-051
+  - PS-DRF-002, PS-DRF-004
+- PS-CNT-004 and PS-CNT-013 were revised to the decided option, and PS-CNT-052 was added, in the change that recorded this decision.
 
 ## Dependent requirements
 
-Requirements whose proposed marker names this ADR:
-
-- PS-GEN-008
-- PS-PKG-004, PS-PKG-005, PS-PKG-006
-- PS-CNT-001, PS-CNT-003, PS-CNT-004, PS-CNT-005, PS-CNT-007, PS-CNT-008, PS-CNT-009, PS-CNT-011, PS-CNT-012, PS-CNT-013, PS-CNT-014, PS-CNT-050, PS-CNT-051
-- PS-KNR-004
-- PS-BST-007, PS-BST-008, PS-BST-051
-- PS-DRF-002, PS-DRF-004
+None. This ADR is approved.

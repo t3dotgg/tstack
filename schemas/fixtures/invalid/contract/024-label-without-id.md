@@ -15,8 +15,7 @@ Applies to all production code in this repository.
 ## Rules
 
 - [REV-001] MUST: Authentication boundaries remain intact.
-- [REV-002] MUST: Every public API change includes regression tests
-  that exercise the changed behaviour.
+- MUST: Every public API change includes regression tests.
 
 ## Decisions
 

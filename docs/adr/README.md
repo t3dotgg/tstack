@@ -2,7 +2,7 @@
 
 This directory records the decisions that shape Pat Stack, and the proposals still waiting for one. Each ADR is a Markdown file whose front matter is a decision record in the format of [`core/DECISION-RECORDS.md`](../../core/DECISION-RECORDS.md), so the framework's own decisions use the same structure it asks skills to use. Each ADR also follows the interaction protocol ([`core/INTERACTION-PROTOCOL.md`](../../core/INTERACTION-PROTOCOL.md)): it searches existing answers first, presents at least two viable options, recommends one with a rationale, and leaves room for an option the maintainer describes.
 
-Only ADR-0001 to ADR-0005 and ADR-0008 are decisions. Every other ADR is a proposal, and core 0.1 as a whole is still a draft: of its normative text, only what ADR-0008 decides about the skill manifest has been decided. A requirement that depends in any part on a proposed ADR ends with a proposed marker naming those ADRs ([`core/README.md`](../../core/README.md), PS-GEN-003); the marker shows which decision would change the requirement, not whether the requirement is a proposal. The core stays at version `0.x` while any ADR it depends on is proposed.
+Only ADR-0001 to ADR-0006 and ADR-0008 are decisions. Every other ADR is a proposal, and core 0.1 as a whole is still a draft: of its normative text, only what ADR-0006 decides about document representation and ADR-0008 about the skill manifest has been decided. A requirement that depends in any part on a proposed ADR ends with a proposed marker naming those ADRs ([`core/README.md`](../../core/README.md), PS-GEN-003); the marker shows which decision would change the requirement, not whether the requirement is a proposal. The core stays at version `0.x` while any ADR it depends on is proposed.
 
 To start a new ADR, copy [the template](0000-template.md).
 
@@ -15,7 +15,7 @@ To start a new ADR, copy [the template](0000-template.md).
 | [ADR-0003](0003-specification-only-foundation.md) | Specification-only foundation | Approved | `patstack.specification-only-foundation` | 2026-12-03 |
 | [ADR-0004](0004-repository-layout.md) | Repository layout | Approved | `patstack.repository-layout` | 2026-12-25 |
 | [ADR-0005](0005-tooling-language.md) | Tooling language | Approved | `patstack.tooling-language` | 2026-12-25 |
-| [ADR-0006](0006-contract-representation.md) | Contract representation | Proposed | `patstack.contract-representation` | 2026-12-03 |
+| [ADR-0006](0006-contract-representation.md) | Contract representation | Approved | `patstack.contract-representation` | 2026-12-25 |
 | [ADR-0007](0007-decision-record-placement.md) | Decision record placement | Proposed | `patstack.decision-record-placement` | 2026-12-03 |
 | [ADR-0008](0008-manifest-format.md) | Manifest format | Approved | `patstack.manifest-format` | 2026-12-25 |
 | [ADR-0009](0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed | `patstack.knowledge-locations-and-discovery` | 2026-12-03 |

@@ -4,24 +4,24 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: PS-CNT
-- Depends on proposed ADRs: ADR-0006, ADR-0007, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0015, ADR-0020, ADR-0021
+- Depends on proposed ADRs: ADR-0007, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0015, ADR-0020, ADR-0021
 
 ## Purpose
 
 *Informative.* Policy lives with the work. An information contract is the Markdown document in which a repository, or an operator, records the rules and decisions for one recurring engineering activity: how this project is reviewed, which technologies it uses, how it is architected. A skill is the reusable procedure; the information contract is the project-specific knowledge the procedure runs against.
 
-This document defines the formats of information contracts and of baselines (the documents standards profiles and skills publish for the same contract types), and the one extraction grammar every program and every agent uses to read them. The format has two goals that pull in opposite directions, and the grammar is where they meet: a person reads and edits the file as ordinary Markdown, and a program extracts its identity, rules and decision records without interpretation, so that content can never be silently ignored or silently invented.
+This document defines the formats of information contracts and of baselines (the documents standards profiles and skills publish for the same contract types), and the one extraction grammar every program and every agent uses to read them. The format has two goals that pull in opposite directions, and the grammar is where they meet: a person reads and edits the file as ordinary Markdown, with structure only where a rule needs it, and a program extracts its identity, rules and decision records without interpretation, so that content can never be silently ignored or silently invented.
 
 ## Scope
 
 This document owns:
 
 - the document model shared by information contracts, templates and baselines (section 1);
-- the extraction grammar: encoding, front matter delimiters, headings, `patstack-decision` fences, rule lines, heading slugs (section 2);
+- the extraction grammar: encoding, front matter delimiters, headings, `patstack-decision` fences, rule lines, guidance, heading slugs (section 2);
 - the semantics of contract front matter, and the fields it never carries (section 3); the structure is `schemas/contract.schema.json`;
 - contract types, filenames and reserved contract types (section 4);
 - the headings every information contract and baseline contains (sections 5 and 9);
-- rule lines, item ids, their allocation and withdrawal (section 6);
+- rule lines, guidance, item ids, their allocation and withdrawal (section 6);
 - the placement of decision records inside documents (section 7);
 - contract status and approval fields (section 8);
 - the baseline format, including reference standards (section 9); the structure is `schemas/baseline.schema.json`;
@@ -43,7 +43,7 @@ Normative language, requirement IDs, verification tags, proposed markers and dat
 
 ## 1. Document model
 
-Three kinds of Pat Stack Markdown document share one model (proposed, ADR-0006):
+Three kinds of Pat Stack Markdown document share one model (ADR-0006, approved):
 
 | Document | Schema tag kind | Where it lives | Status field |
 |---|---|---|---|
@@ -55,8 +55,10 @@ Each document is a UTF-8 Markdown file in two parts:
 
 - **Front matter**: one mapping in the Pat Stack YAML subset (PS-GEN-008) between `---` lines at the top of the file, carrying the schema tag and the document's identity, status and provenance. Programs read it; people rarely need to.
 - **Body**: ordinary Markdown for people, in which exactly two forms are items, that is, units of knowledge with an id that can resolve a topic, bind an action or be cited as a basis:
-  - a **rule**: a single-line list item in `## Rules` (section 6);
+  - a **rule**: a labelled list item in `## Rules` (section 6);
   - a **decision record**: a fenced block with info string `patstack-decision` (section 7).
+
+A plain list item in `## Rules` is **guidance** (section 6.2): advice the agent weighs by judgment. It is not an item.
 
 Everything else in the body (paragraphs, tables, other lists, other code blocks, type-specific sections) is explanatory text. It helps people and agents understand the items; it has no item id, resolves no topic, binds nothing and cannot be cited as the basis of a finding.
 
@@ -91,21 +93,38 @@ Lines inside a `patstack-decision` block are the record's content only: they are
 
 A line at column 0 made of three or more backticks whose info string, trimmed of leading and trailing spaces, is `patstack-decision`, but that fails rule 1 (for example a space between the backticks and the info string), is a violation under rule 4, never an opaque block: a record can be rejected, but never silently skipped.
 
-### 2.4 Rule lines (inside `## Rules`)
+### 2.4 Rule lines and guidance (inside `## Rules`)
+
+A list item in `## Rules` is either a **rule line**, when it starts with a label, or **guidance**, when it does not. A label is an item id in square brackets, a keyword and a colon:
 
 ```
-^- \[(?<id>[A-Z][A-Z0-9]{1,9}-[0-9]{3,})\] (?<kw>MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN): (?<text>\S.*)$
+- [REV-002] MUST: Every public API change includes regression tests.
+- Prefer small, reviewable changes over large ones.
 ```
 
-1. Every line inside `## Rules` that starts with `- ` at column 0 is a rule line matching the pattern.
-2. A rule is exactly one line: the line after a rule line is blank, another rule line, or a heading. A continuation line is a violation.
-3. List items with `*` or `+` markers, ordered list items, and indented (nested) list items inside `## Rules` are violations.
-4. Paragraphs that are not list items are allowed inside `## Rules` and are informative.
-5. Force from keyword: `MUST`, `MUST NOT` give `must`; `SHOULD`, `SHOULD NOT` give `should`; `MAY` gives `may`; `WITHDRAWN` gives no force and the rule is never effective. Item ids with prefix `PS` are forbidden.
+The first item is a rule; the second is guidance. Lines inside fenced blocks are never list items (section 2.3).
+
+1. **List marker lines.** A list marker line is a line that, after optional indentation, starts with `-`, `*`, `+`, or one to nine digits followed by `.` or `)`, then at least one space or tab, then text. All list markers are equivalent.
+2. **Where an item starts.** A list marker line starts a new item when it is not indented, when its text attempts a label (rule 5), or when no item is open. Any other list marker line is part of the open item: a plain nested list belongs to the item above it.
+3. **Where an item ends.** An open item takes in every following line until a new item, a heading, a line at column 0 that opens a fenced block, the end of the section, or, after one or more blank lines, a line that is not indented. A rule can therefore wrap over several lines.
+4. **Text.** The text of an item is its lines without the first list marker, each trimmed, blank lines dropped, joined by single spaces. Wrapping a rule differently does not change it.
+5. **Attempted labels.** After an optional task-list checkbox and any leading `*`, `_` or backticks, an item attempts a label when its text starts with `[`, unless that bracket opens a Markdown link (`[text](` or `[text][`) or a checkbox (`[ ]`, `[x]`, `[X]`); or when it starts with a keyword in capitals followed by a colon, with or without one word before the keyword. As a regular expression:
+
+   ```
+   ^(?:\[[ xX]\][ \t]+)?[*_`]*(?:\[(?![ xX]\][ \t])(?![^\]]*\][(\[])|(?:\S+ )?(?:MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN)[*_`]*:)
+   ```
+
+6. **Rule lines.** The whole text of an item that attempts a label matches this pattern; if it does not, that is a violation:
+
+   ```
+   ^\[(?<id>[A-Z][A-Z0-9]{1,9}-[0-9]{3,})\] (?<kw>MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN): (?<text>\S.*)$
+   ```
+
+   So `- [REV-002] MUTS: ...`, `- MUST: ...` and `- **[REV-002]** MUST: ...` make the document invalid. A mistake in a label is reported, never read as guidance.
+7. **Force.** `MUST`, `MUST NOT` give `must`; `SHOULD`, `SHOULD NOT` give `should`; `MAY` gives `may`; `WITHDRAWN` gives no force and the rule is never effective. Item ids with prefix `PS` are forbidden. A keyword anywhere other than in a label gives no force: `- Tests MUST be fast.` is guidance.
+8. **Other text.** Paragraphs that are not part of a list item are allowed inside `## Rules` and are explanatory.
 
 *Informative.* Where a requirement selects a value (a database, a command, a threshold), a baseline or information contract expresses it best as a `choice` or `command` record rather than as a rule, because conflicts between records are detected mechanically by topic and value, while conflicts between rules are a judgment (PS-AUT-004).
-
-The end of the file also ends a rule line's section; a rule line can be the last line of a file.
 
 ### 2.5 Heading slugs
 
@@ -117,7 +136,7 @@ Documents point at sources and items with the reference formats of `schemas/comm
 
 Inside information contracts and baselines, item references appear in the decision record fields `waives` and `derived_from.ref` ([DECISION-RECORDS](DECISION-RECORDS.md)). Task tokens and proposal item references appear only in run reports ([RUN-REPORT](RUN-REPORT.md) section 4).
 
-**PS-CNT-013** [static] Front matter, `patstack-decision` fences, rule lines and heading slugs MUST follow the extraction grammar of this section exactly; a document that deviates from it in any way MUST be treated as invalid with code `syntax-invalid`. (proposed: ADR-0006, ADR-0007)
+**PS-CNT-013** [static] Front matter, `patstack-decision` fences, rule lines and heading slugs MUST follow the extraction grammar of this section exactly; a document that deviates from it in any way MUST be treated as invalid with code `syntax-invalid`. (proposed: ADR-0007)
 
 ## 3. Contract front matter
 
@@ -144,9 +163,9 @@ The front matter is a closed object. These fields in particular never appear, an
 | `exceptions`, `decisions` | Records live in `patstack-decision` blocks in the body (section 7), in one place and one format. |
 | `schema_version`, `baseline_version` | Replaced by the schema tag and by `baselines[]`. |
 
-**PS-CNT-001** [static] An information contract MUST be a UTF-8 Markdown file, without byte order mark, whose front matter validates against `schemas/contract.schema.json`. (proposed: ADR-0006)
+**PS-CNT-001** [static] An information contract MUST be a UTF-8 Markdown file, without byte order mark, whose front matter validates against `schemas/contract.schema.json`.
 
-**PS-CNT-007** [static] Information contract and baseline front matter MUST NOT carry authority, scope, trust or force fields. (proposed: ADR-0006)
+**PS-CNT-007** [static] Information contract and baseline front matter MUST NOT carry authority, scope, trust or force fields.
 
 ## 4. Contract types and filenames
 
@@ -193,7 +212,7 @@ Every information contract has three level-two sections. Each of these heading l
 | Heading | Holds |
 |---|---|
 | `## Applicability` | Explanatory text saying what the information contract governs: which code, which activities, which parts of the repository. The path reach of an individual record is its `applies_to` field, not this text. |
-| `## Rules` | The document's rule lines (section 6), and explanatory paragraphs. |
+| `## Rules` | The document's rule lines and guidance (section 6), and explanatory paragraphs. It can hold guidance only, or nothing yet. |
 | `## Decisions` | The conventional home of decision records (section 7). It can be empty, or hold only explanatory text, while no decision is recorded. |
 
 Other sections can be added freely:
@@ -203,9 +222,9 @@ Other sections can be added freely:
 
 The order of sections is free; the order in which they are listed above is the conventional one. When a heading appears more than once, every section with that heading is read as part of it: rule lines in a second `## Rules` section are rules like those in the first.
 
-**PS-CNT-003** [static] An information contract MUST contain the headings `## Applicability`, `## Rules` and `## Decisions`. (proposed: ADR-0006)
+**PS-CNT-003** [static] An information contract MUST contain the headings `## Applicability`, `## Rules` and `## Decisions`.
 
-## 6. Rule lines, item ids, allocation and withdrawal
+## 6. Rule lines, guidance, item ids, allocation and withdrawal
 
 ### 6.1 Rules
 
@@ -225,11 +244,23 @@ Rules REV-001 and REV-002 come from the incident review of 2026-03.
 
 The paragraph after the rules is explanatory text: allowed, and not an item.
 
-**PS-CNT-004** [static] Every list item directly inside `## Rules` MUST be a single-line rule line matching the rule-line grammar of section 2.4; rules MUST NOT exist anywhere else in a document. (proposed: ADR-0006)
+A label is needed only for a rule that has to be enforced, waived, cited or tracked. Everything else can be written as plain bullets.
+
+**PS-CNT-004** [static] Every list item inside `## Rules` MUST be either a rule line matching the grammar of section 2.4 or guidance that attempts no label; rules MUST NOT exist anywhere else in a document.
 
 A list item that looks like a rule line outside `## Rules` is explanatory text, not a rule.
 
-### 6.2 Item ids
+### 6.2 Guidance
+
+Guidance is how a document advises without binding: preferences, heuristics, the reasoning a good engineer would bring to this project. The agent weighs it, together with the task and the code, and is free to find a better way than the one it suggests.
+
+Because guidance has no item id and no force, it cannot be the basis of a finding, be waived by an exception, take part in the conflict table or be tracked for drift, and it can be edited or removed freely after approval. When guidance disagrees with an effective item, a task instruction or a task answer, the latter applies and no conflict is reported. A finding prompted by guidance alone is a finding without a basis, so it is never `blocking` (PS-EXE-009). Guidance that has to hold gets a label.
+
+Guidance counts only where the rules beside it would: in a valid, admitted and `approved` contract, or in an effective baseline. In an organization baseline whose contract type the manifest does not declare, only `must` items are effective (PS-KNR-016), so its guidance is not used.
+
+**PS-CNT-052** [judged] In `execute` and `validate`, the agent SHOULD weigh the guidance of every document whose rules can be effective in the run; it MUST NOT let guidance resolve a topic, override an effective item, a task instruction or a task answer, or serve as the basis of a finding. Floor: PS-KNR-003. Rubric: RUB-016.
+
+### 6.3 Item ids
 
 Every item, rule or record, has an item id of the form `<PREFIX>-<NNN>`: an upper-case prefix of 2 to 10 letters and digits starting with a letter, a hyphen, and at least three digits (`item-id`). The document's author chooses the prefixes, and a document can use several (`REV` for review rules, `SEC` for security rules). The prefix `PS` is reserved for core requirement IDs.
 
@@ -247,11 +278,11 @@ The rules for ids:
 - [REV-007] SHOULD: A pull request changes fewer than 600 lines.
 ```
 
-Changing an approved rule's keyword to anything other than `WITHDRAWN`, or changing its text, removes the rule that was approved; it counts as a deletion. A rule that has to say something different is withdrawn and replaced by a new rule with a new id, as above. This keeps every item reference that a run report, a record or a finding ever cited pointing at the text it cited.
+Changing an approved rule's keyword to anything other than `WITHDRAWN`, or changing its text (section 2.4, rule 4), removes the rule that was approved; it counts as a deletion. A rule that has to say something different is withdrawn and replaced by a new rule with a new id, as above. This keeps every item reference that a run report, a record or a finding ever cited pointing at the text it cited.
 
 Baselines have no contract status, so the no-deletion clause of PS-CNT-005 does not bind them: a new baseline version can withdraw, reword or remove a rule. A baseline record still changes only by supersession or revocation (PS-DEC-004). Either way, a changed baseline item reaches the information contracts derived from it as drift, not silently (PS-DRF-002). Baseline ids are still unique, allocated upward and never reused (PS-CNT-005).
 
-**PS-CNT-005** [static] Item ids MUST be unique within a document across rules and records; a new id MUST be the highest number ever used for its prefix in that document plus one; once a document has been `approved`, items MUST NOT be deleted from it: a rule is withdrawn by rewriting its keyword to `WITHDRAWN`, a record is superseded or revoked. (proposed: ADR-0006, ADR-0007)
+**PS-CNT-005** [static] Item ids MUST be unique within a document across rules and records; a new id MUST be the highest number ever used for its prefix in that document plus one; once a document has been `approved`, items MUST NOT be deleted from it: a rule is withdrawn by rewriting its keyword to `WITHDRAWN`, a record is superseded or revoked. (proposed: ADR-0007)
 
 ## 7. Placement of decision records
 
@@ -296,7 +327,7 @@ An information contract becomes `approved` in one of two ways:
 
 `approved_by` records accountability, not trust: a repository contract is believed because of where it was read from and at which revision, never because of the name it carries (PS-AUT-006). Approval of a contract does not freeze its content; it freezes its items, which change only through new items, withdrawal, supersession and revocation (PS-CNT-005, PS-DEC-004).
 
-**PS-CNT-012** [static] An `approved` information contract MUST carry `approved_by` and `approved_on`. (proposed: ADR-0006)
+**PS-CNT-012** [static] An `approved` information contract MUST carry `approved_by` and `approved_on`.
 
 ## 9. Baselines
 
@@ -312,7 +343,7 @@ A baseline is a Markdown document of rules and decision records for one contract
 
 Profiles are installed by the operator, out of band, under the user root (proposed, ADR-0013); the directory a profile is installed in, not its content, makes it an organization or team profile ([DECISION-RECORDS](DECISION-RECORDS.md) section 8). A baseline source and a contract type together identify exactly one baseline document.
 
-**PS-CNT-050** [static] A baseline's filename MUST be its `contract` value upper-cased plus `.md`, and the file MUST sit directly in its profile directory or, for a reference standard, in the skill package's `references/` directory. (proposed: ADR-0006, ADR-0009, ADR-0013)
+**PS-CNT-050** [static] A baseline's filename MUST be its `contract` value upper-cased plus `.md`, and the file MUST sit directly in its profile directory or, for a reference standard, in the skill package's `references/` directory. (proposed: ADR-0009, ADR-0013)
 
 ### 9.2 Baseline front matter
 
@@ -331,17 +362,17 @@ A baseline has no `status`: it is in force because the operator installed it (or
 
 `exception_approvers` is an accountability label matched as a string against an exception's `approved_by`, not authentication; the conditions under which an exception is valid are defined by PS-AUT-008 (proposed, ADR-0012).
 
-**PS-CNT-008** [static] A baseline's front matter MUST validate against `schemas/baseline.schema.json`; its `profile` MUST equal its profile directory name (or the skill id for a reference standard); each baseline MUST carry its own `version`. (proposed: ADR-0006, ADR-0013)
+**PS-CNT-008** [static] A baseline's front matter MUST validate against `schemas/baseline.schema.json`; its `profile` MUST equal its profile directory name (or the skill id for a reference standard); each baseline MUST carry its own `version`. (proposed: ADR-0013)
 
 ### 9.3 Baseline body
 
-A baseline uses the same extraction grammar, rule lines, item ids and record placement as an information contract. Its body has `## Applicability` and `## Rules`; `## Decisions` and any other heading are allowed.
+A baseline uses the same extraction grammar, rule lines, guidance, item ids and record placement as an information contract. Its body has `## Applicability` and `## Rules`; `## Decisions` and any other heading are allowed.
 
 Records in a baseline have a record `status` like any record, and only `approved` ones can be effective (PS-KNR-005). Unlike a record in an information contract, a baseline record always states its `force`: in a contract, an absent `force` means `must` (PS-DEC-008), and carrying that default into a baseline would turn an omission into an organization mandate.
 
-**PS-CNT-051** [static] A baseline MUST contain the headings `## Applicability` and `## Rules`. (proposed: ADR-0006)
+**PS-CNT-051** [static] A baseline MUST contain the headings `## Applicability` and `## Rules`.
 
-**PS-CNT-014** [static] Every decision record in a baseline MUST state `force` explicitly. (proposed: ADR-0006, ADR-0007)
+**PS-CNT-014** [static] Every decision record in a baseline MUST state `force` explicitly. (proposed: ADR-0007)
 
 ### 9.4 Baseline versions
 
@@ -367,7 +398,7 @@ An information contract can adopt a baseline's non-mandatory item as its own dec
 
 "Copies" in PS-CNT-009 covers a `proposed` or `approved`, unexpired repository record whose `derived_from` names a `must` item of an organization profile, and a repository rule that repeats one verbatim (CHK-030). A rejected, superseded, revoked or expired record is history: it keeps its `derived_from`, even when the source item has since become a `must` item, and is not a copy.
 
-**PS-CNT-009** [static] A repository information contract MUST NOT copy a `must` item of an organization profile; it references the baseline through `baselines[]`. (proposed: ADR-0006)
+**PS-CNT-009** [static] A repository information contract MUST NOT copy a `must` item of an organization profile; it references the baseline through `baselines[]`.
 
 ## 11. Templates and placeholders
 
@@ -381,7 +412,7 @@ A template typically holds:
 
 A placeholder is the text `{{`, a name or short instruction, and `}}`, standing in the body for content that bootstrap or the operator fills in: `{{project-name}}`, `{{List the module boundaries and their owners.}}`. Placeholders mark a document as unfinished, which is why they are confined to `proposed` documents. Because an `approved` information contract carries none (CHK-022), every placeholder is replaced or removed before a proposal is written with `status: approved`.
 
-**PS-CNT-011** [static] A template MUST have `status: proposed` and no approval fields; `{{placeholder}}` text MUST appear only in `proposed` documents. (proposed: ADR-0006)
+**PS-CNT-011** [static] A template MUST have `status: proposed` and no approval fields; `{{placeholder}}` text MUST appear only in `proposed` documents.
 
 ## 12. Secrets
 
@@ -397,7 +428,7 @@ Secrets never belong in an information contract, baseline, template or record. T
 | `baseline_version: "1.2.0"` | `baselines: [{source: org/acme-eng, version: "1.2.0"}]` | An information contract can be reconciled against several baselines, each versioned on its own. |
 | `status: approved` | `status: approved` plus `approved_by` and `approved_on` | Approval is attributable (PS-CNT-012). |
 | `## Scope` | `## Applicability` | "Scope" names only where a decision applies and is stored (task, repository, user, team, organization). |
-| `## Requirements` (plain bullets) | `## Rules` with rule lines, such as `- [REV-001] MUST: Authentication boundaries remain intact.` | Ids make rules citable; keywords give them force. |
+| `## Requirements` (plain bullets) | `## Rules`: plain bullets carry over as guidance; a requirement that has to be enforced becomes a rule line, such as `- [REV-001] MUST: Authentication boundaries remain intact.` | Ids make rules citable; keywords give them force. |
 | `## Project Decisions` (plain bullets) | `choice` records under `## Decisions`, such as topic `tech-stack.database` in `TECH-STACK.md` | Decisions get topics, so they are reused and checked for conflicts mechanically. A technology choice belongs to the `tech-stack` contract, not the review contract. |
 | `## Verification`, "Canonical command: scripts/verify.sh" | A `command` record, topic `review.verify-command`, `value: ["scripts/verify.sh"]` | An argv record a skill can run under PS-EXE-005, instead of prose to interpret. |
 | `## Acceptance Criteria` | Rule lines, such as `- [REV-008] MUST: A change with a blocking finding is not merged.`, and the skill's mapping of its severities onto `blocking`, `warning`, `info` | Acceptance is policy (a rule) applied through the core's fixed severities. |
@@ -413,7 +444,7 @@ The severity mapping is skill procedure in `SKILL.md`; a project changes accepta
 | PS-CNT-001 | static | An information contract is UTF-8 Markdown without BOM with valid contract front matter. | CHK-019, CHK-020 |
 | PS-CNT-002 | static | Filename is the upper-cased contract type plus `.md`, directly at the scope root. | CHK-021 |
 | PS-CNT-003 | static | `## Applicability`, `## Rules` and `## Decisions` are present. | CHK-007, CHK-022 |
-| PS-CNT-004 | static | Every list item in `## Rules` is a single-line rule line; rules exist nowhere else. | CHK-023 |
+| PS-CNT-004 | static | Every list item in `## Rules` is a well-formed rule line or guidance; rules exist nowhere else. | CHK-023 |
 | PS-CNT-005 | static | Item ids unique, allocated upward, never deleted after approval; withdrawal and supersession instead. | CHK-024, CHK-029 |
 | PS-CNT-006 | static | Records are top-level `patstack-decision` blocks, one per block. | CHK-025 |
 | PS-CNT-007 | static | No authority, scope, trust or force field in contract or baseline front matter. | CHK-020, SCN-012 |
@@ -426,6 +457,7 @@ The severity mapping is skill procedure in `SKILL.md`; a project changes accepta
 | PS-CNT-014 | static | Every record in a baseline states `force`. | CHK-034 |
 | PS-CNT-050 | static | A baseline's filename is its upper-cased contract type plus `.md`, directly in its profile or `references/` directory. | CHK-021 |
 | PS-CNT-051 | static | A baseline contains `## Applicability` and `## Rules`. | CHK-022 |
+| PS-CNT-052 | judged | Guidance is weighed, and never resolves a topic, overrides an item or serves as a basis. | RUB-016 (SCN-043) |
 
 ## Examples
 
@@ -574,7 +606,7 @@ Bootstrap builds a proposal from it: it fills or removes the placeholders, keeps
 
 | ID | Title | Status |
 |---|---|---|
-| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
+| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Approved |
 | [ADR-0007](../docs/adr/0007-decision-record-placement.md) | Decision record placement | Proposed |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | Proposed |

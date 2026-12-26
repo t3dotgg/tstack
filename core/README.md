@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: PS-GEN
-- Depends on proposed ADRs: ADR-0006, ADR-0015, ADR-0019, ADR-0023
+- Depends on proposed ADRs: ADR-0015, ADR-0019, ADR-0023
 
 ## Purpose
 
@@ -28,7 +28,7 @@ It cites, and never restates:
 
 ## Status
 
-Core 0.1 as a whole is a draft. Apart from what ADR-0008 decides about the skill manifest, it is a proposal: its normative text states what the core would require if the proposed architecture decision records (ADRs) it depends on were approved. Only six ADRs record decisions:
+Core 0.1 as a whole is a draft. Apart from what ADR-0006 decides about document representation and ADR-0008 about the skill manifest, it is a proposal: its normative text states what the core would require if the proposed architecture decision records (ADRs) it depends on were approved. Only seven ADRs record decisions:
 
 | ADR | Decision |
 |---|---|
@@ -37,6 +37,7 @@ Core 0.1 as a whole is a draft. Apart from what ADR-0008 decides about the skill
 | [ADR-0003](../docs/adr/0003-specification-only-foundation.md) | This phase ships specifications, JSON Schemas and example fixtures only; no executable tooling is committed. |
 | [ADR-0004](../docs/adr/0004-repository-layout.md) | The repository contains only directories with content; each later directory is added by the phase that needs it. |
 | [ADR-0005](../docs/adr/0005-tooling-language.md) | Pat Stack's tools are written in TypeScript on Node LTS, and the shared runtime is built before the reference skills. |
+| [ADR-0006](../docs/adr/0006-contract-representation.md) | Information contracts and baselines are Markdown with YAML-subset front matter; in `## Rules`, plain bullets are guidance and labelled ones are rules. |
 | [ADR-0008](../docs/adr/0008-manifest-format.md) | A skill declares its manifest in `patstack.yaml`, with its topics declared and the `resolve` and `persist` stages fixed to the core procedure. |
 
 Every other ADR is proposed. Because of ADR-0003, no validator and no behavioural harness exist yet, so no skill can claim conformance to core 0.1 until both exist (PS-CNF-001, [CONFORMANCE](CONFORMANCE.md) section 11). The core version stays `0.x` while any ADR the core depends on is proposed.
@@ -107,9 +108,9 @@ Every requirement carries exactly one verification tag, which states how conform
 
 ### Proposed markers
 
-Of the approved ADRs, only ADR-0008 settles requirements: those listed in its `## Consequences`, as far as they concern the skill manifest. Every other normative sentence of core 0.1 is a proposal, whether or not it carries a marker. The proposed marker does not say whether a requirement is proposed; it says which undecided ADRs would change it.
+Of the approved ADRs, only ADR-0006 and ADR-0008 settle requirements: those listed in their `## Consequences`, as far as they concern document representation and the skill manifest. Every other normative sentence of core 0.1 is a proposal, whether or not it carries a marker. The proposed marker does not say whether a requirement is proposed; it says which undecided ADRs would change it.
 
-**PS-GEN-003** [static] A requirement that depends in any part on a proposed ADR MUST end with the marker `(proposed: ...)` listing every such ADR, comma-separated in ascending order, for example `(proposed: ADR-0006, ADR-0010)`.
+**PS-GEN-003** [static] A requirement that depends in any part on a proposed ADR MUST end with the marker `(proposed: ...)` listing every such ADR, comma-separated in ascending order, for example `(proposed: ADR-0009, ADR-0010)`.
 
 Dependence includes using a term, format, location, field or variable that a proposed ADR defines. Each ADR lists, under its `## Dependent requirements` heading, exactly the requirements whose marker names it (CHK-061). No core document cites a source that is not committed to this repository (CHK-066).
 
@@ -155,12 +156,12 @@ These conventions apply to every schema under `schemas/`, every fixture under `s
 ### Schemas and serialization
 
 - Every schema is a JSON Schema draft 2020-12 document. Its `$id` scheme is described in [schemas/README.md](../schemas/README.md) (proposed, ADR-0015).
-- Schemas validate the data model only, so the same schema validates an instance authored in YAML or in JSON. Skill manifests are YAML (ADR-0008, approved); contract, baseline and standalone decision record metadata is YAML front matter (ADR-0006); run reports are JSON (ADR-0019, ADR-0023). An instance carrying the same data in JSON validates identically.
+- Schemas validate the data model only, so the same schema validates an instance authored in YAML or in JSON. Skill manifests are YAML (ADR-0008, approved); contract, baseline and standalone decision record metadata is YAML front matter (ADR-0006, approved); run reports are JSON (ADR-0019, ADR-0023). An instance carrying the same data in JSON validates identically.
 - Rules that JSON Schema cannot express are static checks, catalogued in [CONFORMANCE](CONFORMANCE.md) and named in the `$comment` of the schema concerned.
 
 ### The Pat Stack YAML subset
 
-The Pat Stack YAML subset (proposed as part of ADR-0006) is YAML 1.2 restricted to the core schema, with:
+The Pat Stack YAML subset (ADR-0006, approved) is YAML 1.2 restricted to the core schema, with:
 
 - no anchors, aliases, tags, merge keys or multi-document streams;
 - duplicate mapping keys treated as an error;
@@ -168,7 +169,7 @@ The Pat Stack YAML subset (proposed as part of ADR-0006) is YAML 1.2 restricted 
 
 A parser that applies YAML 1.1 rules (timestamps, `yes`, `no`, `on` and `off` as booleans, sexagesimal numbers) is non-conforming. The normative reading of any YAML input is its YAML 1.2 core-schema result, and fixtures pin that result (see [Examples](#examples)). Quoting versions and dates is recommended anyway, so that documents survive tools outside Pat Stack that apply YAML 1.1 rules.
 
-**PS-GEN-008** [static] YAML input MUST conform to the Pat Stack YAML subset, and a conforming reader MUST produce its YAML 1.2 core-schema result. (proposed: ADR-0006)
+**PS-GEN-008** [static] YAML input MUST conform to the Pat Stack YAML subset, and a conforming reader MUST produce its YAML 1.2 core-schema result.
 
 ### Types, closure and paths
 
@@ -228,7 +229,7 @@ Recommended reading order: [GLOSSARY](GLOSSARY.md), [SKILL-CONTRACT](SKILL-CONTR
 | [GLOSSARY.md](GLOSSARY.md) | none | yes (definitions only) | Term definitions and identifier spellings | Draft |
 | [SKILL-CONTRACT.md](SKILL-CONTRACT.md) | `SKL` | yes | Lifecycle, stage sequence, modes, stage statuses, skip reasons, outcome, invariants, author obligations, nested runs | Draft |
 | [SKILL-PACKAGE.md](SKILL-PACKAGE.md) | `PKG` | yes | Package layout, manifest semantics, topic declarations, compatibility, core in force, core instruction delivery, adapters, installation independence | Draft |
-| [INFORMATION-CONTRACTS.md](INFORMATION-CONTRACTS.md) | `CNT` | yes | Contract and baseline formats, extraction grammar, rule lines, item ids, record placement, filenames, reserved contract types | Draft |
+| [INFORMATION-CONTRACTS.md](INFORMATION-CONTRACTS.md) | `CNT` | yes | Contract and baseline formats, extraction grammar, rule lines, guidance, item ids, record placement, filenames, reserved contract types | Draft |
 | [DECISION-RECORDS.md](DECISION-RECORDS.md) | `DEC` | yes | Record fields, kinds, statuses, supersession, stores per scope, approver identity, contract creation | Draft |
 | [KNOWLEDGE-RESOLUTION.md](KNOWLEDGE-RESOLUTION.md) | `KNR` | yes | Run context, discovery order, containment, recognition, trusted-revision mechanics, effective items, resolution, lookup | Draft |
 | [AUTHORITY.md](AUTHORITY.md) | `AUT` | yes | Authority levels, authority by source, precedence, conflicts, trust, exceptions, deviations, untrusted content, write rights, approvals, threat model | Draft |
@@ -252,7 +253,6 @@ Each row names a proposed ADR and the requirement areas in which at least one re
 
 | ADR | Title | Areas with marked requirements |
 |---|---|---|
-| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | `GEN`, `PKG`, `CNT`, `KNR`, `BST`, `DRF` |
 | [ADR-0007](../docs/adr/0007-decision-record-placement.md) | Decision record placement | `CNT`, `DEC`, `EXE` |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | `SKL`, `PKG`, `CNT`, `DEC`, `KNR`, `AUT`, `EXE` |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | `KNR`, `AUT`, `INT`, `BST`, `EXE`, `DRF` |
@@ -330,7 +330,7 @@ The bold ID says who owns the requirement (its area), the tag says how it is ver
 | [ADR-0001](../docs/adr/0001-licence.md) | Licence | Approved |
 | [ADR-0002](../docs/adr/0002-quarantine-tstack-prior-art.md) | Quarantine of tstack prior art | Approved |
 | [ADR-0003](../docs/adr/0003-specification-only-foundation.md) | Specification-only foundation | Approved |
-| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
+| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Approved |
 | [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Approved |
 | [ADR-0015](../docs/adr/0015-versioning-and-compatibility.md) | Versioning and compatibility | Proposed |
 | [ADR-0019](../docs/adr/0019-run-context-and-unattended-runs.md) | Run context and unattended runs | Proposed |
