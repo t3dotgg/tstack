@@ -292,7 +292,7 @@ Pat Stack records its own architecture decisions in the format it asks of every 
 
 The rules an ADR satisfies are PS-GEN-012. Two adjustments follow from ADRs being separate files rather than records in one document: the ADRs under `docs/adr/` share one id space, and an ADR's `supersedes` and `superseded_by` name other ADRs of that directory. ADRs are never knowledge sources for a skill run: they do not sit at a scope root, and discovery never reads them (PS-KNR-001).
 
-Only ADR-0001 to ADR-0003 and ADR-0005 are `approved` in core 0.1. The first three are decisions the human stated, recorded with `origin: authored`, and ratified by merging the pull request that records them; ADR-0005 is a drafted question the human answered, recorded with `origin: asked`. Every other ADR is `proposed` with `origin: drafted`.
+Only ADR-0001 to ADR-0005 and ADR-0008 are `approved` in core 0.1. The first three are decisions the human stated, recorded with `origin: authored`, and ratified by merging the pull request that records them; ADR-0004, ADR-0005 and ADR-0008 are drafted questions the human answered, recorded with `origin: asked`. Every other ADR is `proposed` with `origin: drafted`.
 
 ## Requirements index
 

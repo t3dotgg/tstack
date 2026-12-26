@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: PS-SKL
-- Depends on proposed ADRs: ADR-0008, ADR-0009, ADR-0010, ADR-0011, ADR-0013, ADR-0014, ADR-0019, ADR-0022, ADR-0023
+- Depends on proposed ADRs: ADR-0009, ADR-0010, ADR-0011, ADR-0013, ADR-0014, ADR-0019, ADR-0022, ADR-0023
 
 ## Purpose
 
@@ -405,7 +405,7 @@ The run summary, whose rendering is owned by [RUN-REPORT](RUN-REPORT.md) (PS-RPT
 
 | ID | Title | Status |
 |---|---|---|
-| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Proposed |
+| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Approved |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | Proposed |
 | [ADR-0011](../docs/adr/0011-trusted-revision.md) | Trusted revision | Proposed |

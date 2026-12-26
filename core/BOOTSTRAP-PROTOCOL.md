@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: PS-BST
-- Depends on proposed ADRs: ADR-0006, ADR-0008, ADR-0010, ADR-0013, ADR-0016, ADR-0019, ADR-0023
+- Depends on proposed ADRs: ADR-0006, ADR-0010, ADR-0013, ADR-0016, ADR-0019, ADR-0023
 
 ## Purpose
 
@@ -73,9 +73,9 @@ The author's intent describes raw bootstrap in five steps. Each maps onto the li
 
 When the skill ships no reference standard for its primary type, step 2 uses the template alone and `baselines[]` stays empty.
 
-**PS-BST-002** [trace] Bootstrap MUST start from the template that the manifest names for the primary contract, MUST produce a proposed primary contract, and MUST NOT write anything. (proposed: ADR-0008)
+**PS-BST-002** [trace] Bootstrap MUST start from the template that the manifest names for the primary contract, MUST produce a proposed primary contract, and MUST NOT write anything.
 
-**PS-BST-008** [trace] In `raw-bootstrap`, the reference standard MUST supply recommendations only, and the proposal MUST list it in `baselines[]` as `skill/<skill-id>` with the reference standard's own version. (proposed: ADR-0006, ADR-0008)
+**PS-BST-008** [trace] In `raw-bootstrap`, the reference standard MUST supply recommendations only, and the proposal MUST list it in `baselines[]` as `skill/<skill-id>` with the reference standard's own version. (proposed: ADR-0006)
 
 ## 4. Policy bootstrap steps
 
@@ -270,7 +270,7 @@ A skill that declares no primary contract never bootstraps: its runs are in `con
 | ADR | Title | Status |
 |---|---|---|
 | [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
-| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Proposed |
+| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Approved |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | Proposed |
 | [ADR-0013](../docs/adr/0013-profile-distribution.md) | Profile distribution | Proposed |

@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: PS-GEN
-- Depends on proposed ADRs: ADR-0006, ADR-0008, ADR-0015, ADR-0019, ADR-0023
+- Depends on proposed ADRs: ADR-0006, ADR-0015, ADR-0019, ADR-0023
 
 ## Purpose
 
@@ -28,14 +28,16 @@ It cites, and never restates:
 
 ## Status
 
-The whole of core 0.1 is a draft proposal. Its normative text states what the core would require if the proposed architecture decision records (ADRs) it depends on were approved. Only four ADRs record decisions:
+Core 0.1 as a whole is a draft. Apart from what ADR-0008 decides about the skill manifest, it is a proposal: its normative text states what the core would require if the proposed architecture decision records (ADRs) it depends on were approved. Only six ADRs record decisions:
 
 | ADR | Decision |
 |---|---|
 | [ADR-0001](../docs/adr/0001-licence.md) | The project is distributed under the MIT licence with a dual copyright notice. |
 | [ADR-0002](../docs/adr/0002-quarantine-tstack-prior-art.md) | The forked tstack skills are quarantined, untouched, under `reference/tstack/` as non-conforming prior art; `skills/` is reserved for conforming skills. |
 | [ADR-0003](../docs/adr/0003-specification-only-foundation.md) | This phase ships specifications, JSON Schemas and example fixtures only; no executable tooling is committed. |
+| [ADR-0004](../docs/adr/0004-repository-layout.md) | The repository contains only directories with content; each later directory is added by the phase that needs it. |
 | [ADR-0005](../docs/adr/0005-tooling-language.md) | Pat Stack's tools are written in TypeScript on Node LTS, and the shared runtime is built before the reference skills. |
+| [ADR-0008](../docs/adr/0008-manifest-format.md) | A skill declares its manifest in `patstack.yaml`, with its topics declared and the `resolve` and `persist` stages fixed to the core procedure. |
 
 Every other ADR is proposed. Because of ADR-0003, no validator and no behavioural harness exist yet, so no skill can claim conformance to core 0.1 until both exist (PS-CNF-001, [CONFORMANCE](CONFORMANCE.md) section 11). The core version stays `0.x` while any ADR the core depends on is proposed.
 
@@ -105,7 +107,7 @@ Every requirement carries exactly one verification tag, which states how conform
 
 ### Proposed markers
 
-Because only ADR-0001 to ADR-0003 and ADR-0005 are decisions, and ADR-0005 changes no requirement, every normative sentence of core 0.1 is a proposal. The proposed marker does not say whether a requirement is proposed; it says which ADR decisions would change it.
+Of the approved ADRs, only ADR-0008 settles requirements: those listed in its `## Consequences`, as far as they concern the skill manifest. Every other normative sentence of core 0.1 is a proposal, whether or not it carries a marker. The proposed marker does not say whether a requirement is proposed; it says which undecided ADRs would change it.
 
 **PS-GEN-003** [static] A requirement that depends in any part on a proposed ADR MUST end with the marker `(proposed: ...)` listing every such ADR, comma-separated in ascending order, for example `(proposed: ADR-0006, ADR-0010)`.
 
@@ -153,7 +155,7 @@ These conventions apply to every schema under `schemas/`, every fixture under `s
 ### Schemas and serialization
 
 - Every schema is a JSON Schema draft 2020-12 document. Its `$id` scheme is described in [schemas/README.md](../schemas/README.md) (proposed, ADR-0015).
-- Schemas validate the data model only, so the same schema validates an instance authored in YAML or in JSON. Skill manifests are proposed as YAML (ADR-0008); contract, baseline and standalone decision record metadata is YAML front matter (ADR-0006); run reports are JSON (ADR-0019, ADR-0023). An instance carrying the same data in JSON validates identically.
+- Schemas validate the data model only, so the same schema validates an instance authored in YAML or in JSON. Skill manifests are YAML (ADR-0008, approved); contract, baseline and standalone decision record metadata is YAML front matter (ADR-0006); run reports are JSON (ADR-0019, ADR-0023). An instance carrying the same data in JSON validates identically.
 - Rules that JSON Schema cannot express are static checks, catalogued in [CONFORMANCE](CONFORMANCE.md) and named in the `$comment` of the schema concerned.
 
 ### The Pat Stack YAML subset
@@ -250,10 +252,8 @@ Each row names a proposed ADR and the requirement areas in which at least one re
 
 | ADR | Title | Areas with marked requirements |
 |---|---|---|
-| [ADR-0004](../docs/adr/0004-repository-layout.md) | Repository layout | None directly; repository structure outside the core |
 | [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | `GEN`, `PKG`, `CNT`, `KNR`, `BST`, `DRF` |
 | [ADR-0007](../docs/adr/0007-decision-record-placement.md) | Decision record placement | `CNT`, `DEC`, `EXE` |
-| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | `PKG`, `KNR`, `INT`, `BST`, `EXE`, `CNF` |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | `SKL`, `PKG`, `CNT`, `DEC`, `KNR`, `AUT`, `EXE` |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | `KNR`, `AUT`, `INT`, `BST`, `EXE`, `DRF` |
 | [ADR-0011](../docs/adr/0011-trusted-revision.md) | Trusted revision | `SKL`, `KNR`, `AUT`, `INT`, `EXE` |
@@ -331,7 +331,7 @@ The bold ID says who owns the requirement (its area), the tag says how it is ver
 | [ADR-0002](../docs/adr/0002-quarantine-tstack-prior-art.md) | Quarantine of tstack prior art | Approved |
 | [ADR-0003](../docs/adr/0003-specification-only-foundation.md) | Specification-only foundation | Approved |
 | [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
-| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Proposed |
+| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Approved |
 | [ADR-0015](../docs/adr/0015-versioning-and-compatibility.md) | Versioning and compatibility | Proposed |
 | [ADR-0019](../docs/adr/0019-run-context-and-unattended-runs.md) | Run context and unattended runs | Proposed |
 | [ADR-0023](../docs/adr/0023-run-report-as-evidence.md) | Run report as evidence | Proposed |

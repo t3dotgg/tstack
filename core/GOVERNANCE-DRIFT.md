@@ -198,7 +198,7 @@ A run on `2026-12-03`:
 
 | ADR | Title | Status |
 |---|---|---|
-| [ADR-0004](../docs/adr/0004-repository-layout.md) | Repository layout | Proposed |
+| [ADR-0004](../docs/adr/0004-repository-layout.md) | Repository layout | Approved |
 | [ADR-0005](../docs/adr/0005-tooling-language.md) | Tooling language | Approved |
 | [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | Proposed |

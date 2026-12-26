@@ -4,7 +4,7 @@
 - Normative: no
 - Core version: 0.1
 
-This directory holds the JSON Schemas of Pat Stack core 0.1 and the fixtures that pin their behaviour. The schemas are part of the core (they are released with `core/` under one core version, PS-GEN-006), but this README is informative: it explains how the schemas are organized, what they enforce, and how the fixtures were built and verified. Like every normative text of core 0.1, the schemas are a draft proposal. Only ADR-0001 to ADR-0003 and ADR-0005 are decisions; every design choice the schemas encode that depends on a proposed ADR is named below and in each schema's `$comment`.
+This directory holds the JSON Schemas of Pat Stack core 0.1 and the fixtures that pin their behaviour. The schemas are part of the core (they are released with `core/` under one core version, PS-GEN-006), but this README is informative: it explains how the schemas are organized, what they enforce, and how the fixtures were built and verified. The schemas are a draft, like the rest of core 0.1, and a proposal except where they encode the manifest format decided by ADR-0008. Only ADR-0001 to ADR-0005 and ADR-0008 are decisions; every design choice the schemas encode that depends on a proposed ADR is named below and in each schema's `$comment`.
 
 ## Contents
 
@@ -25,7 +25,7 @@ This directory holds the JSON Schemas of Pat Stack core 0.1 and the fixtures tha
 | File | `$id` | Schema tag (`patstack`) | Validates | Semantics owned by | Proposed in |
 |---|---|---|---|---|---|
 | `common.schema.json` | `urn:patstack:schema:common:0.1` | (none) | Nothing by itself: `$defs` only | `core/GLOSSARY.md` lists the same values in prose (PS-GEN-005) | ADR-0015 (`$id` scheme) |
-| `skill-manifest.schema.json` | `urn:patstack:schema:skill-manifest:0.1` | `skill-manifest/0.1` | A skill manifest (`patstack.yaml`) | `core/SKILL-PACKAGE.md` (PS-PKG-002) | ADR-0008, ADR-0015 |
+| `skill-manifest.schema.json` | `urn:patstack:schema:skill-manifest:0.1` | `skill-manifest/0.1` | A skill manifest (`patstack.yaml`) | `core/SKILL-PACKAGE.md` (PS-PKG-002) | ADR-0015 |
 | `contract.schema.json` | `urn:patstack:schema:contract:0.1` | `contract/0.1` | The front matter of an information contract | `core/INFORMATION-CONTRACTS.md` (PS-CNT-001) | ADR-0006, ADR-0015 |
 | `baseline.schema.json` | `urn:patstack:schema:baseline:0.1` | `baseline/0.1` | The front matter of a baseline (profile baseline or reference standard) | `core/INFORMATION-CONTRACTS.md` (PS-CNT-008) | ADR-0006, ADR-0013, ADR-0015 |
 | `decision-record.schema.json` | `urn:patstack:schema:decision-record:0.1` | `decision-record/0.1` (standalone records only) | One decision record: a `patstack-decision` block, a standalone record, or ADR front matter | `core/DECISION-RECORDS.md` (PS-DEC-001) | ADR-0007, ADR-0012, ADR-0015 |
@@ -47,7 +47,7 @@ A URN is not retrievable, so a validator preloads all six schemas into its regis
 
 ## Serialization neutrality and YAML input
 
-The schemas validate the data model, not a file format, so an instance with the same data validates identically whether it was authored in YAML or JSON. The formats in use are proposals: manifests are YAML (ADR-0008); contract, baseline and standalone record metadata is YAML front matter (ADR-0006); run reports are JSON (ADR-0019, ADR-0023). Two valid fixtures exist only to prove neutrality: `valid/skill-manifest/004-json-form.json` and `valid/decision-record/007-json-form.json` carry the same data as their YAML siblings.
+The schemas validate the data model, not a file format, so an instance with the same data validates identically whether it was authored in YAML or JSON. Manifests are YAML (ADR-0008, approved). The other formats in use are proposals: contract, baseline and standalone record metadata is YAML front matter (ADR-0006); run reports are JSON (ADR-0019, ADR-0023). Two valid fixtures exist only to prove neutrality: `valid/skill-manifest/004-json-form.json` and `valid/decision-record/007-json-form.json` carry the same data as their YAML siblings.
 
 YAML input is read under the Pat Stack YAML subset with YAML 1.2 core-schema results (PS-GEN-008, proposed in ADR-0006). Because the schemas type versions and dates as strings, the difference between YAML 1.2 and YAML 1.1 parsers is visible at validation time. These fixtures pin the YAML 1.2 result:
 
@@ -106,10 +106,10 @@ Every valid fixture is schema-valid and fails no check. Every invalid fixture te
 | `skill-manifest` | 4 | 15 | The `code-review` manifest (`valid/skill-manifest/002-code-review.yaml`, the manifest every run report fixture is checked against); an `interaction` block (PS-SKL-010); `persist` with steps (PS-PKG-014); two schema-valid manifests that fail CHK-005 and CHK-009 with CHK-014 |
 | `contract` | 10 | 23 | A pending supersession, and derived records kept as history (valid); a settled supersession without its back-reference (CHK-028); CRLF line endings, `###` subheadings in `## Rules` and a withdrawn rule (valid); eight extraction-grammar violations (BOM, unclosed front matter, tilde fence, decision block in a list or a blockquote, rule continuation, `*` bullet, nested rule) failing CHK-019; self-declared authority and scope; the banned status `accepted` |
 | `baseline` | 2 | 4 | An organization baseline with `exception_approvers` and a reference standard; a record without `force` (CHK-034) |
-| `decision-record` | 10 | 14 | Proposed and approved ADR front matter, copied from ADR-0008 and ADR-0001; an option with a canonical `value`; a shell-string command; two schema-valid records that fail CHK-027 |
+| `decision-record` | 10 | 14 | Proposed and approved ADR front matter, copied from ADR-0015 and ADR-0001; an option with a canonical `value`; a shell-string command; two schema-valid records that fail CHK-027 |
 | `run-report` | 10 | 11 | Partial blocking, the single `patstack.provisional` question in `discover`, an approval with `answer.excluded`, a repository command approved in `validate`, a bootstrap proposal accepted `task-only`, and a blocking finding based on one of its items; five schema-valid reports that fail CHK-040, CHK-042, CHK-044 or CHK-045 |
 
-The names and people in fixtures (`acme-eng`, Jane Doe, Alex Martin) are invented, except in the two ADR fixtures: `valid/decision-record/006-adr-proposed.yaml` and `valid/decision-record/008-adr-approved.yaml` are copies of the front matter of [ADR-0008](../docs/adr/0008-manifest-format.md) and [ADR-0001](../docs/adr/0001-licence.md). When either ADR's front matter changes, its fixture changes with it.
+The names and people in fixtures (`acme-eng`, Jane Doe, Alex Martin) are invented, except in the two ADR fixtures: `valid/decision-record/006-adr-proposed.yaml` and `valid/decision-record/008-adr-approved.yaml` are copies of the front matter of [ADR-0015](../docs/adr/0015-versioning-and-compatibility.md) and [ADR-0001](../docs/adr/0001-licence.md). When either ADR's front matter changes, its fixture changes with it.
 
 ### Contexts
 

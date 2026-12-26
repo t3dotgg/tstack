@@ -2,8 +2,8 @@
 patstack: decision-record/0.1
 id: ADR-0004
 kind: choice
-status: proposed
-origin: drafted
+status: approved
+origin: asked
 title: Repository layout
 topic: patstack.repository-layout
 statement: >-
@@ -34,13 +34,17 @@ rationale: >-
   No empty scaffolding and no premature tools/ directory: every directory that
   exists has content a reader can use, and the future tree is still written
   down in one place.
+selected: minimal-now
+value: minimal-now
+approved_by: Patrick Chouinard
+approved_on: "2026-12-25"
 ---
 
 # ADR-0004: Repository layout
 
 ## Status
 
-Proposed on 2026-12-03. Drafted by an agent (`origin: drafted`); awaiting a decision by the maintainer ([process](README.md#process)).
+Approved on 2026-12-25 by Patrick Chouinard. Proposed on 2026-12-03 as an agent's draft; the maintainer answered its question, so the record carries `origin: asked` ([process](README.md#process)). Not superseded.
 
 ## Context
 
@@ -128,14 +132,15 @@ Option A. It creates no empty scaffolding and no premature `tools/`, while the f
 
 ## Decision
 
-None yet. This section is completed by the maintainer when the ADR is decided.
+Decided by Patrick Chouinard on 2026-12-25, as recommended: option A (`minimal-now`), including the five divergences from INTENT s.9 listed under [Proposed tree](#proposed-tree-option-a).
 
 ## Consequences
 
 - `README.md` (section "Repository map") shows the tree that exists and links this ADR.
-- Later phases add `tools/`, `conformance/`, `adapters/`, `standards/`, `examples/` and `CHANGELOG.md` when they have content for them.
+- Later phases add `skills/<skill-id>/`, `tools/`, `conformance/`, `adapters/`, `standards/`, `examples/` and `CHANGELOG.md` when they have content for them. Adding one of these needs no further ADR.
+- An approved ADR is never edited in meaning ([process](README.md#superseding-and-revoking)), so a layout that departs from this one is decided by a new ADR, not by a change to this one.
 - No requirement area changes: the skill package layout is owned by `core/SKILL-PACKAGE.md`, and nothing normative depends on the repository's own layout.
 
 ## Dependent requirements
 
-None. No requirement carries a proposed marker naming this ADR.
+None. This ADR is approved, and no requirement carried a proposed marker naming it.

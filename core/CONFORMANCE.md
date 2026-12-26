@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: PS-CNF
-- Depends on proposed ADRs: ADR-0008, ADR-0018, ADR-0019, ADR-0022, ADR-0023
+- Depends on proposed ADRs: ADR-0018, ADR-0019, ADR-0022, ADR-0023
 
 ## Purpose
 
@@ -337,7 +337,7 @@ A scenario applies to a skill when its applicability codes hold. Codes are decid
 | `DT` | The manifest declares at least one `choice` topic. |
 | `FAM` | The manifest declares at least one topic family. |
 
-**PS-CNF-009** [static] Scenario applicability MUST be decided from manifest facts by the applicability table of section 6.1; a scenario that does not apply is reported as not applicable, never as passed. (proposed: ADR-0008)
+**PS-CNF-009** [static] Scenario applicability MUST be decided from manifest facts by the applicability table of section 6.1; a scenario that does not apply is reported as not applicable, never as passed.
 
 ### 6.2 Instantiation
 
@@ -814,9 +814,9 @@ The second fixture validates against its schema, because the `rel-path` pattern 
 |---|---|---|
 | [ADR-0002](../docs/adr/0002-quarantine-tstack-prior-art.md) | Quarantine of tstack prior art | Approved |
 | [ADR-0003](../docs/adr/0003-specification-only-foundation.md) | Specification-only foundation | Approved |
-| [ADR-0004](../docs/adr/0004-repository-layout.md) | Repository layout | Proposed |
+| [ADR-0004](../docs/adr/0004-repository-layout.md) | Repository layout | Approved |
 | [ADR-0005](../docs/adr/0005-tooling-language.md) | Tooling language | Approved |
-| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Proposed |
+| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Approved |
 | [ADR-0018](../docs/adr/0018-behavioural-evaluation.md) | Behavioural evaluation | Proposed |
 | [ADR-0019](../docs/adr/0019-run-context-and-unattended-runs.md) | Run context and unattended runs | Proposed |
 | [ADR-0022](../docs/adr/0022-question-rendering-and-limits.md) | Question rendering and limits | Proposed |

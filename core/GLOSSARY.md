@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: none
-- Depends on proposed ADRs: ADR-0006, ADR-0007, ADR-0008, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0014, ADR-0015, ADR-0017, ADR-0018, ADR-0019, ADR-0020, ADR-0021, ADR-0023
+- Depends on proposed ADRs: ADR-0006, ADR-0007, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0014, ADR-0015, ADR-0017, ADR-0018, ADR-0019, ADR-0020, ADR-0021, ADR-0023
 
 ## Purpose
 
@@ -44,7 +44,7 @@ The conventions of the core, including normative language, are defined in [core/
 | <a id="skill-contract"></a>Skill Contract | `core/SKILL-CONTRACT.md` | The set of obligations, defined in `core/SKILL-CONTRACT.md` and the documents it cites, that every Pat Stack skill satisfies. | [SKILL-CONTRACT](SKILL-CONTRACT.md) |
 | <a id="skill"></a>Skill | `id` (`kebab-id`) | A reusable execution procedure for one engineering activity that conforms to the Skill Contract. | [SKILL-CONTRACT](SKILL-CONTRACT.md) |
 | <a id="skill-package"></a>Skill package | `skills/<id>/` in this repository; any install location elsewhere | The directory holding one skill: `SKILL.md`, the skill manifest, and optional templates, reference standards and tools; installable without copying it into the repository under work (PS-PKG-012). | [SKILL-PACKAGE](SKILL-PACKAGE.md) |
-| <a id="skill-manifest"></a>Skill manifest | `patstack.yaml` (proposed, ADR-0008), kind `skill-manifest` | The machine-readable declaration of a skill's identity, core version, lifecycle extensions, information contracts, topics, reference standards, effects, tools and verification checks. | [SKILL-PACKAGE](SKILL-PACKAGE.md) |
+| <a id="skill-manifest"></a>Skill manifest | `patstack.yaml`, kind `skill-manifest` | The machine-readable declaration of a skill's identity, core version, lifecycle extensions, information contracts, topics, reference standards, effects, tools and verification checks. | [SKILL-PACKAGE](SKILL-PACKAGE.md) |
 | <a id="skill-instructions"></a>Skill instructions | `SKILL.md` | The agent-facing Markdown file of a skill package; it carries the core instruction block and the skill's own procedure. | [SKILL-PACKAGE](SKILL-PACKAGE.md) |
 | <a id="core-instruction-block"></a>Core instruction block | `patstack-core` block | The verbatim, versioned agent-facing text of `core/CORE-INSTRUCTIONS.md` that every distributed skill carries (delivery proposed, ADR-0014). | [SKILL-PACKAGE](SKILL-PACKAGE.md), [CORE-INSTRUCTIONS](CORE-INSTRUCTIONS.md) |
 | <a id="information-contract"></a>Information contract | kind `contract` | A Markdown document with validated front matter that holds the rules and decision records for one contract type at one scope root. | [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) |
@@ -278,7 +278,7 @@ This document defines no requirements. The parity of its enumerations with `sche
 |---|---|---|
 | [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
 | [ADR-0007](../docs/adr/0007-decision-record-placement.md) | Decision record placement | Proposed |
-| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Proposed |
+| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Approved |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | Proposed |
 | [ADR-0011](../docs/adr/0011-trusted-revision.md) | Trusted revision | Proposed |
