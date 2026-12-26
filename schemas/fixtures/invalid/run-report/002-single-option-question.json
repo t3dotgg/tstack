@@ -1,0 +1,194 @@
+{
+  "patstack": "run-report/0.1",
+  "skill": {
+    "id": "code-review",
+    "version": "0.1.0"
+  },
+  "run_id": "run-invalid-002",
+  "operator": "Jane Doe",
+  "evaluation_date": "2026-12-03",
+  "interactive": true,
+  "mode": "raw-bootstrap",
+  "stages": [
+    {
+      "stage": "discover",
+      "status": "completed"
+    },
+    {
+      "stage": "bootstrap",
+      "status": "completed"
+    },
+    {
+      "stage": "resolve",
+      "status": "completed"
+    },
+    {
+      "stage": "persist",
+      "status": "completed"
+    },
+    {
+      "stage": "execute",
+      "status": "completed"
+    },
+    {
+      "stage": "validate",
+      "status": "completed"
+    }
+  ],
+  "sources": [
+    {
+      "path": "skill/code-review:patstack.yaml",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "skill-manifest",
+      "version": "0.1.0"
+    },
+    {
+      "path": "skill/code-review:references/REVIEW.md",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "baseline",
+      "contract": "review",
+      "version": "1.0.0"
+    },
+    {
+      "path": "user:REVIEW.md",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "contract",
+      "contract": "review",
+      "status": "approved"
+    },
+    {
+      "path": "repo:REVIEW.md",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "persist",
+      "kind": "contract",
+      "contract": "review",
+      "status": "approved"
+    }
+  ],
+  "instructions": [
+    {
+      "id": "I-001",
+      "text": "Review the changes on this branch against main."
+    }
+  ],
+  "resolved": [
+    {
+      "topic": "review.max-nits",
+      "source": "repo:REVIEW.md#REV-004",
+      "authority": "project",
+      "value": 3
+    },
+    {
+      "topic": "review.verify-command",
+      "source": "user:REVIEW.md#PREF-001",
+      "authority": "preference",
+      "value": [
+        "make",
+        "verify"
+      ]
+    }
+  ],
+  "overridden": [],
+  "questions": [
+    {
+      "id": "Q-001",
+      "stage": "resolve",
+      "kind": "decision",
+      "topic": "review.max-nits",
+      "reason": "missing",
+      "prompt": "How many nits may a review report?",
+      "options": [
+        {
+          "id": "three",
+          "label": "At most three nits",
+          "summary": "Keeps reviews focused on consequential findings.",
+          "value": 3
+        }
+      ],
+      "recommended": "three",
+      "rationale": "A cap keeps reviewer attention on findings that change the merge decision.",
+      "persistence_offer": {
+        "scopes": [
+          "task",
+          "repository",
+          "user"
+        ],
+        "recommended": "repository"
+      },
+      "answer": {
+        "source": "human",
+        "selected": "three",
+        "scope": "repository"
+      }
+    },
+    {
+      "id": "Q-002",
+      "stage": "persist",
+      "kind": "approval",
+      "target": "repo:REVIEW.md",
+      "prompt": "Create REVIEW.md with rules REV-001 to REV-003 and decision REV-004.",
+      "answer": {
+        "source": "human",
+        "selected": "approve"
+      }
+    }
+  ],
+  "writes": [
+    {
+      "path": "repo:REVIEW.md",
+      "scope": "repository",
+      "action": "create-contract",
+      "items": [
+        "REV-001",
+        "REV-002",
+        "REV-003",
+        "REV-004"
+      ],
+      "approval": "Q-002"
+    }
+  ],
+  "proposals": [],
+  "findings": [
+    {
+      "id": "F-001",
+      "kind": "knowledge-gap",
+      "code": "contract-missing",
+      "severity": "info",
+      "summary": "The consumed contract type architecture has no contract at any scope root.",
+      "evidence": [
+        "list-directory repo:. found no ARCHITECTURE.md",
+        "list-directory user:. found no ARCHITECTURE.md"
+      ]
+    }
+  ],
+  "verification": [
+    {
+      "check": "canonical-verify",
+      "required": true,
+      "status": "passed",
+      "command": [
+        "make",
+        "verify"
+      ],
+      "source": "user:REVIEW.md#PREF-001",
+      "exit_code": 0,
+      "evidence": [
+        "make verify exited with code 0"
+      ]
+    }
+  ],
+  "blocked_actions": [],
+  "effects": {
+    "declared": "read-only",
+    "observed": "read-only",
+    "escalation_approved": false
+  },
+  "outcome": "succeeded"
+}

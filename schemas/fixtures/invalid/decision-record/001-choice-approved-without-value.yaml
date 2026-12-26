@@ -1,0 +1,9 @@
+patstack: decision-record/0.1
+id: TS-004
+kind: choice
+topic: tech-stack.database
+status: approved
+origin: authored
+statement: Services in this repository store relational data in PostgreSQL.
+approved_by: Jane Doe
+approved_on: "2026-11-20"

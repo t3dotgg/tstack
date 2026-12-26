@@ -1,0 +1,38 @@
+patstack: decision-record/0.1
+id: ADR-0008
+kind: choice
+status: proposed
+origin: drafted
+title: Manifest format
+topic: patstack.manifest-format
+statement: >-
+  A skill declares its manifest in patstack.yaml, a YAML-subset file at the
+  package root that declares the topics the skill may ask or resolve and fixes
+  the resolve and persist stages to the core procedure.
+question: In which serialization, file and shape does a skill declare its manifest?
+options:
+  - id: patstack-yaml
+    label: patstack.yaml (YAML subset) with topics[] and resolve and persist fixed to core
+    summary: >-
+      Self-identifying filename; same parser as front matter; declared topics
+      make cross-skill reuse and conflict detection mechanical.
+  - id: manifest-yaml
+    label: manifest.yaml (INTENT s.9)
+    summary: >-
+      Generic name; discovery must inspect content to recognize it.
+  - id: patstack-json
+    label: patstack.json
+    summary: >-
+      Self-identifying filename and the simplest parser, but no comments and
+      less comfortable to edit by hand.
+  - id: skill-front-matter
+    label: Fields inside SKILL.md front matter
+    summary: >-
+      One file, but collides with front matter that agent hosts parse and
+      validate by their own rules.
+recommended: patstack-yaml
+rationale: >-
+  A self-identifying filename makes discovery a filename match, YAML parsing is
+  already required for front matter, and declared topics make cross-skill reuse
+  and conflict detection mechanical; SKILL.md front matter collides with
+  vendor-parsed fields.

@@ -1,0 +1,23 @@
+patstack: decision-record/0.1
+id: REV-008
+kind: choice
+topic: review.max-nits
+status: approved
+origin: asked
+statement: A review reports at most three nits.
+question: How many nits may a review report?
+options:
+  - id: three
+    label: At most three nits
+    summary: Keeps reviews focused on consequential findings.
+    value: 3
+  - id: unlimited
+    label: No cap
+    summary: Reports every nit found.
+    value: null
+recommended: three
+rationale: A cap keeps reviewer attention on findings that change the merge decision.
+selected: three
+value: 5
+approved_by: Jane Doe
+approved_on: "2026-11-20"

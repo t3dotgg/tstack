@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:patstack:schema:baseline:0.1",
+  "title": "Pat Stack baseline front matter",
+  "description": "The front matter of a baseline: a Markdown document of rules and decision records for one contract type, carrying its own SemVer version, published in a standards profile or shipped as a reference standard.",
+  "$comment": "Owner: core/INFORMATION-CONTRACTS.md (PS-CNT-008). Proposed: ADR-0006 (representation), ADR-0013 (profiles and per-baseline versions), ADR-0015 (schema tag). There is no status field (a baseline is effective because it is installed) and no scope field (the profile directory assigns team or organization); the object is closed (PS-CNT-007, PS-GEN-009). Body rules are static checks: extraction grammar (CHK-019), headings ## Applicability and ## Rules (CHK-022), rule lines (CHK-023), unique item ids (CHK-024), embedded records (CHK-025), profile equals the directory name (CHK-032), explicit force on every record (CHK-034).",
+  "type": "object",
+  "required": ["patstack", "contract", "profile", "version"],
+  "additionalProperties": false,
+  "patternProperties": {
+    "^x-": {
+      "$comment": "Extension keys without governance effect. PS-GEN-009, PS-GEN-013."
+    }
+  },
+  "properties": {
+    "patstack": {
+      "$comment": "Kind and core version. PS-GEN-007, PS-KNR-002.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/schema-tag-baseline"
+    },
+    "contract": {
+      "$comment": "Contract type this baseline governs; the filename is its upper-case form plus .md, directly in the profile directory or the package references/ directory (core/INFORMATION-CONTRACTS.md section 9, CHK-021). Reserved types per PS-CNT-010.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/contract-type"
+    },
+    "profile": {
+      "$comment": "Owning profile; equals the profile directory name, or the skill id for a reference standard (CHK-008, CHK-032). PS-CNT-008, PS-PKG-006.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/kebab-id"
+    },
+    "version": {
+      "$comment": "This baseline's own version, independent of other baselines in the profile and, for a reference standard, of the skill version. PS-CNT-008, PS-DRF-002.",
+      "$ref": "urn:patstack:schema:common:0.1#/$defs/semver"
+    },
+    "exception_approvers": {
+      "$comment": "Names accountable for approving exceptions to this baseline's must items, matched by string; an accountability label, not authentication. Absent means its mandatory items cannot be waived. PS-AUT-008. Proposed: ADR-0012.",
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    }
+  }
+}

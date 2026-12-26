@@ -1,0 +1,23 @@
+patstack: decision-record/0.1
+id: TS-004
+kind: choice
+topic: tech-stack.database
+status: approved
+origin: asked
+statement: Services in this repository store relational data in PostgreSQL.
+question: Which database do services in this repository use?
+options:
+  - id: postgresql
+    label: PostgreSQL
+    summary: Mature relational database with strong transactional guarantees; needs a server.
+  - id: sqlite
+    label: SQLite
+    summary: Embedded and free of administration; limited concurrent writes.
+recommended: postgresql
+rationale: The services have several concurrent writers and need row-level locking.
+selected: postgresql
+value: postgresql
+assumptions:
+  - Services run with more than one concurrent writer.
+approved_by: Jane Doe
+approved_on: "2026-11-20"

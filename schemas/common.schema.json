@@ -1,0 +1,405 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:patstack:schema:common:0.1",
+  "title": "Pat Stack common definitions",
+  "description": "Shared enumerations, identifier patterns and value shapes for every Pat Stack schema of core 0.1. This file is the only machine definition of each enumeration and pattern; core/GLOSSARY.md lists the identical values in prose.",
+  "$comment": "Contains $defs only and validates nothing by itself. Enumeration values and their order are fixed by core/GLOSSARY.md (PS-GEN-005, checked by CHK-060). Patterns carry every constraint; format is never relied upon (PS-GEN-010). The $id scheme is proposed in ADR-0015.",
+  "$defs": {
+    "stage": {
+      "description": "The six stages of every run, in lifecycle order.",
+      "$comment": "Owner: core/SKILL-CONTRACT.md (PS-SKL-001, PS-SKL-002).",
+      "type": "string",
+      "enum": ["discover", "bootstrap", "resolve", "persist", "execute", "validate"]
+    },
+    "mode": {
+      "description": "Operating mode, selected once per run by the mode table. No mode is named after the execute stage.",
+      "$comment": "Owner: core/SKILL-CONTRACT.md (PS-SKL-003).",
+      "type": "string",
+      "enum": ["raw-bootstrap", "policy-bootstrap", "contract-execution"]
+    },
+    "stage-status": {
+      "description": "Result of one stage entry.",
+      "$comment": "Owner: core/SKILL-CONTRACT.md (PS-SKL-002, PS-SKL-012).",
+      "type": "string",
+      "enum": ["completed", "skipped", "blocked", "failed"]
+    },
+    "skip-reason": {
+      "description": "Why a stage entry was skipped.",
+      "$comment": "Owner: core/SKILL-CONTRACT.md (PS-SKL-002, PS-SKL-007, PS-SKL-051, PS-BST-001).",
+      "type": "string",
+      "enum": ["contract-execution", "no-primary-contract", "nothing-to-persist", "deferred", "non-interactive", "upstream-blocked", "cancelled"]
+    },
+    "scope": {
+      "description": "Where a decision applies and is stored. Never a field on a stored record.",
+      "$comment": "Owner: core/DECISION-RECORDS.md for locations (PS-DEC-006); core/AUTHORITY.md for write rights (PS-AUT-010).",
+      "type": "string",
+      "enum": ["task", "repository", "user", "team", "organization"]
+    },
+    "authority": {
+      "description": "How binding an item is, highest first. Derived from load location and force, never declared.",
+      "$comment": "Owner: core/AUTHORITY.md (PS-AUT-001, PS-AUT-002). The binding set is mandatory, project and instruction (PS-AUT-001). Proposed: ADR-0010.",
+      "type": "string",
+      "enum": ["mandatory", "project", "instruction", "preference", "recommendation", "observation"]
+    },
+    "trust": {
+      "description": "How far a source location is believed. Assigned by location, never declared.",
+      "$comment": "Owner: core/AUTHORITY.md (PS-AUT-006). Proposed: ADR-0011.",
+      "type": "string",
+      "enum": ["trusted", "provisional", "untrusted"]
+    },
+    "force": {
+      "description": "Strength of an item, from the BCP 14 keyword of a rule line or a record's force field.",
+      "$comment": "Owner: core/INFORMATION-CONTRACTS.md for rule lines (PS-CNT-004); core/DECISION-RECORDS.md for records (PS-DEC-008).",
+      "type": "string",
+      "enum": ["must", "should", "may"]
+    },
+    "contract-status": {
+      "description": "Status of an information contract as a whole.",
+      "$comment": "Owner: core/INFORMATION-CONTRACTS.md (PS-CNT-011, PS-CNT-012).",
+      "type": "string",
+      "enum": ["proposed", "approved"]
+    },
+    "record-status": {
+      "description": "Lifecycle state of a decision record and of an ADR.",
+      "$comment": "Owner: core/DECISION-RECORDS.md (PS-DEC-003).",
+      "type": "string",
+      "enum": ["proposed", "approved", "rejected", "superseded", "revoked"]
+    },
+    "record-kind": {
+      "description": "A selected value, an executable argv, or a waiver of one mandatory item.",
+      "$comment": "Owner: core/DECISION-RECORDS.md (PS-DEC-002).",
+      "type": "string",
+      "enum": ["choice", "command", "exception"]
+    },
+    "origin": {
+      "description": "How a record came to exist.",
+      "$comment": "Owner: core/DECISION-RECORDS.md (PS-BST-004 requires it on proposals).",
+      "type": "string",
+      "enum": ["asked", "authored", "bootstrapped", "observed", "drafted"]
+    },
+    "topic-kind": {
+      "description": "What a declared topic resolves to: a selected option value, an argv, or a free-text fact.",
+      "$comment": "Owner: core/SKILL-PACKAGE.md (PS-PKG-013). Proposed: ADR-0008.",
+      "type": "string",
+      "enum": ["choice", "command", "information"]
+    },
+    "contract-role": {
+      "description": "A skill's relationship to a contract type.",
+      "$comment": "Owner: core/SKILL-PACKAGE.md (PS-PKG-005).",
+      "type": "string",
+      "enum": ["primary", "consumed"]
+    },
+    "effects": {
+      "description": "Ordered maximum side effect of the execute stage, lowest first.",
+      "$comment": "Owner: core/EXECUTION-PRINCIPLES.md (PS-EXE-006).",
+      "type": "string",
+      "enum": ["read-only", "workspace-write", "external-write"]
+    },
+    "question-kind": {
+      "description": "Choose among alternatives; supply a fact only the human has; accept or refuse one exact change or operation.",
+      "$comment": "Owner: core/INTERACTION-PROTOCOL.md (PS-INT-002).",
+      "type": "string",
+      "enum": ["decision", "information", "approval"]
+    },
+    "question-reason": {
+      "description": "Why a decision or information question reached the human.",
+      "$comment": "Owner: core/INTERACTION-PROTOCOL.md (PS-INT-006).",
+      "type": "string",
+      "enum": ["missing", "conflict", "reopened", "drift"]
+    },
+    "approval-answer": {
+      "description": "Choices of an approval question; task-only is offered only for a bootstrap proposal.",
+      "$comment": "Owner: core/INTERACTION-PROTOCOL.md (PS-INT-013); task-only semantics in PS-BST-009.",
+      "type": "string",
+      "enum": ["approve", "modify", "reject", "task-only"]
+    },
+    "drift-response": {
+      "description": "Option ids of a drift decision question.",
+      "$comment": "Owner: core/GOVERNANCE-DRIFT.md (PS-DRF-003); fixed ids per PS-INT-015.",
+      "type": "string",
+      "enum": ["adopt", "keep", "defer"]
+    },
+    "answer-source": {
+      "description": "Who supplied an answer.",
+      "$comment": "Owner: core/INTERACTION-PROTOCOL.md (PS-INT-011). Proposed: ADR-0019.",
+      "type": "string",
+      "enum": ["human", "assumed", "none"]
+    },
+    "conflict-resolution": {
+      "description": "How a conflict ended in this run.",
+      "$comment": "Owner: core/AUTHORITY.md (PS-AUT-004, PS-AUT-014). Proposed: ADR-0010.",
+      "type": "string",
+      "enum": ["blocked", "answered", "deviation"]
+    },
+    "write-action": {
+      "description": "The kind of knowledge write performed in persist.",
+      "$comment": "Owner: core/DECISION-RECORDS.md (PS-DEC-004, PS-DEC-013).",
+      "type": "string",
+      "enum": ["create-contract", "add-item", "update-item", "supersede-item", "update-front-matter"]
+    },
+    "finding-kind": {
+      "description": "Category of a finding.",
+      "$comment": "Owner: core/RUN-REPORT.md (field); each code table is owned by the document named in its own definition.",
+      "type": "string",
+      "enum": ["conflict", "drift", "authority", "invalid-source", "knowledge-gap", "domain"]
+    },
+    "drift-code": {
+      "description": "Code of a drift finding.",
+      "$comment": "Owner: core/GOVERNANCE-DRIFT.md (PS-DRF-002); severities enforced in run-report.schema.json (PS-RPT-007).",
+      "type": "string",
+      "enum": ["baseline-updated", "baseline-older", "baseline-unavailable", "derived-item-changed", "expired", "version-incompatible", "practice-divergence"]
+    },
+    "authority-code": {
+      "description": "Code of an authority finding.",
+      "$comment": "Owner: core/AUTHORITY.md; severities enforced in run-report.schema.json (PS-RPT-007).",
+      "type": "string",
+      "enum": ["untrusted-instruction", "exception-invalid", "provisional-unconfirmed", "no-trusted-revision", "effects-exceeded", "context-in-repository"]
+    },
+    "invalid-source-code": {
+      "description": "Code of an invalid-source finding.",
+      "$comment": "Owner: core/KNOWLEDGE-RESOLUTION.md (PS-KNR-004, PS-KNR-019); all warning.",
+      "type": "string",
+      "enum": ["schema-invalid", "yaml-invalid", "syntax-invalid", "duplicate-id", "duplicate-topic", "unresolved-reference", "version-incompatible"]
+    },
+    "knowledge-gap-code": {
+      "description": "Code of a knowledge-gap finding.",
+      "$comment": "Owner: core/GOVERNANCE-DRIFT.md (PS-DRF-009, PS-KNR-017); all info.",
+      "type": "string",
+      "enum": ["contract-missing", "decision-missing", "correction"]
+    },
+    "severity": {
+      "description": "Impact of a finding on acceptance of its subject; fixed per code. Skills map any domain scale onto these three.",
+      "$comment": "Owner: core/RUN-REPORT.md (PS-RPT-007) for enforcement; PS-EXE-009 for findings with a basis.",
+      "type": "string",
+      "enum": ["blocking", "warning", "info"]
+    },
+    "verification-status": {
+      "description": "Derived from tool evidence: exit 0 is passed, non-zero is failed, failure to start or termination by signal or timeout is error, not started is not-run.",
+      "$comment": "Owner: core/EXECUTION-PRINCIPLES.md (PS-EXE-004).",
+      "type": "string",
+      "enum": ["passed", "failed", "error", "not-run"]
+    },
+    "outcome": {
+      "description": "Final result of a run, derived after the last stage entry.",
+      "$comment": "Owner: core/SKILL-CONTRACT.md (PS-SKL-008).",
+      "type": "string",
+      "enum": ["succeeded", "failed", "blocked", "cancelled"]
+    },
+    "kebab-id": {
+      "description": "Skill id or profile id: lowercase words of letters and digits joined by single hyphens, at most 64 characters.",
+      "$comment": "Owner: core/SKILL-PACKAGE.md (PS-PKG-003) for skill ids; core/INFORMATION-CONTRACTS.md (PS-CNT-008) for profile ids.",
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+    },
+    "contract-type": {
+      "description": "Identifier of a kind of information contract; fixes the filename and owns the topic namespace of the same name.",
+      "$comment": "Owner: core/INFORMATION-CONTRACTS.md (PS-CNT-002, PS-CNT-010). Reserved values per PS-CNT-010. Proposed: ADR-0009, ADR-0021.",
+      "allOf": [
+        { "$ref": "#/$defs/kebab-id" },
+        {
+          "not": {
+            "enum": ["patstack", "task", "agents", "claude", "gemini", "readme", "license", "licence", "changelog", "contributing", "codeowners"]
+          }
+        }
+      ]
+    },
+    "baseline-source": {
+      "description": "Identity of a baseline's origin: org/<profile-id>, team/<profile-id> or skill/<skill-id>.",
+      "$comment": "Owner: core/INFORMATION-CONTRACTS.md (PS-CNT-009); input of drift (PS-DRF-002). Proposed: ADR-0013.",
+      "type": "string",
+      "pattern": "^(org|team|skill)/[a-z][a-z0-9]*(-[a-z0-9]+)*$"
+    },
+    "topic": {
+      "description": "Dotted key <contract-type>.<subject> naming the question a choice or command record answers: exactly two segments, except that a task. topic may carry further segments. Prefix patstack. is reserved for the core and prefix task. for task topics.",
+      "$comment": "Owner: core/SKILL-PACKAGE.md for declarations (PS-PKG-013); core/INTERACTION-PROTOCOL.md for task topics (PS-INT-014); core/DECISION-RECORDS.md for the prefix rule inside documents (PS-DEC-005).",
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^(task(\\.[a-z0-9]+(-[a-z0-9]+)*)+|[a-z][a-z0-9]*(-[a-z0-9]+)*\\.[a-z0-9]+(-[a-z0-9]+)*)$"
+    },
+    "item-id": {
+      "description": "Identifier of a rule or decision record, unique within its document and never reused, for example REV-003 or ADR-0008. The prefix PS is reserved for requirement IDs.",
+      "$comment": "Owner: core/INFORMATION-CONTRACTS.md (PS-CNT-005); uniqueness is CHK-024.",
+      "type": "string",
+      "pattern": "^[A-Z][A-Z0-9]{1,9}-[0-9]{3,}$",
+      "not": { "pattern": "^PS-" }
+    },
+    "path-token": {
+      "description": "Machine-independent path <root>:<relative-path> whose root is repo, user, org/<profile-id>, team/<profile-id> or skill/<skill-id>.",
+      "$comment": "Owner: core/RUN-REPORT.md (PS-RPT-004); grammar in core/INFORMATION-CONTRACTS.md. Segments of .. are rejected by checks, not by this pattern (PS-GEN-011).",
+      "type": "string",
+      "pattern": "^(repo|user|(org|team|skill)/[a-z][a-z0-9]*(-[a-z0-9]+)*):[A-Za-z0-9._][A-Za-z0-9._/-]*$"
+    },
+    "item-ref": {
+      "description": "Pointer to one item: <path-token>#<item-id>, for example org/acme-eng:REVIEW.md#SEC-004.",
+      "$comment": "Owner: core/KNOWLEDGE-RESOLUTION.md (references); used by PS-AUT-004, PS-KNR-006.",
+      "type": "string",
+      "pattern": "^(repo|user|(org|team|skill)/[a-z][a-z0-9]*(-[a-z0-9]+)*):[A-Za-z0-9._][A-Za-z0-9._/-]*#[A-Z][A-Z0-9]{1,9}-[0-9]{3,}$",
+      "not": { "pattern": "#PS-" }
+    },
+    "task-token": {
+      "description": "A task answer (task:Q-NNN) or a task instruction (task:I-NNN) of the current run.",
+      "$comment": "Owner: core/RUN-REPORT.md (PS-RPT-004).",
+      "type": "string",
+      "pattern": "^task:(Q|I)-[0-9]{3,}$"
+    },
+    "proposal-item-ref": {
+      "description": "An item of a proposal accepted task-only: task:P-NNN#<item-id>.",
+      "$comment": "Owner: core/RUN-REPORT.md (PS-RPT-004); semantics in PS-BST-009.",
+      "type": "string",
+      "pattern": "^task:P-[0-9]{3,}#[A-Z][A-Z0-9]{1,9}-[0-9]{3,}$",
+      "not": { "pattern": "#PS-" }
+    },
+    "core-version": {
+      "description": "MAJOR.MINOR string identifying a core release.",
+      "$comment": "Owner: core/README.md (PS-GEN-006); compatibility rule in PS-PKG-008. Proposed: ADR-0015.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    },
+    "semver": {
+      "description": "Semantic Versioning 2.0.0 version string, used for skills and baselines.",
+      "$comment": "Owner: core/SKILL-PACKAGE.md (skill versions); core/INFORMATION-CONTRACTS.md (baseline versions, PS-CNT-008). Proposed: ADR-0015.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(\\+([0-9a-zA-Z-]+(\\.[0-9a-zA-Z-]+)*))?$"
+    },
+    "date": {
+      "description": "UTC calendar date YYYY-MM-DD with zero-padded month and day.",
+      "$comment": "Owner: core/README.md (PS-GEN-010). Calendar validity (for example 2026-02-30) is checked by tools, not by this pattern.",
+      "type": "string",
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
+    },
+    "rel-path": {
+      "description": "POSIX relative path. Segments of .. are rejected by CHK-005.",
+      "$comment": "Owner: core/README.md (PS-GEN-011).",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._][A-Za-z0-9._/-]*$"
+    },
+    "steps-path": {
+      "description": "A rel-path, optionally followed by #<heading-slug>; the slug algorithm is part of the extraction grammar.",
+      "$comment": "Owner: core/SKILL-PACKAGE.md (PS-PKG-004); slug rule in core/INFORMATION-CONTRACTS.md. That the anchor resolves to a heading is CHK-005. Proposed: ADR-0006, ADR-0008.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._][A-Za-z0-9._/-]*(#[^#\\sA-Z]+)?$"
+    },
+    "requirement-id": {
+      "description": "A core requirement ID PS-<AREA>-<NNN>.",
+      "$comment": "Owner: core/README.md (PS-GEN-001).",
+      "type": "string",
+      "pattern": "^PS-[A-Z]{3}-[0-9]{3}$"
+    },
+    "check-id": {
+      "description": "A static check ID.",
+      "$comment": "Owner: core/CONFORMANCE.md (PS-CNF-002).",
+      "type": "string",
+      "pattern": "^CHK-[0-9]{3}$"
+    },
+    "scenario-id": {
+      "description": "A behavioural scenario ID.",
+      "$comment": "Owner: core/CONFORMANCE.md (PS-CNF-002).",
+      "type": "string",
+      "pattern": "^SCN-[0-9]{3}$"
+    },
+    "rubric-id": {
+      "description": "A rubric item ID.",
+      "$comment": "Owner: core/CONFORMANCE.md (PS-CNF-010).",
+      "type": "string",
+      "pattern": "^RUB-[0-9]{3}$"
+    },
+    "question-id": {
+      "description": "Run-local question id Q-NNN.",
+      "$comment": "Owner: core/RUN-REPORT.md.",
+      "type": "string",
+      "pattern": "^Q-[0-9]{3,}$"
+    },
+    "instruction-id": {
+      "description": "Run-local task instruction id I-NNN.",
+      "$comment": "Owner: core/RUN-REPORT.md.",
+      "type": "string",
+      "pattern": "^I-[0-9]{3,}$"
+    },
+    "finding-id": {
+      "description": "Run-local finding id F-NNN.",
+      "$comment": "Owner: core/RUN-REPORT.md.",
+      "type": "string",
+      "pattern": "^F-[0-9]{3,}$"
+    },
+    "proposal-id": {
+      "description": "Run-local proposal id P-NNN.",
+      "$comment": "Owner: core/RUN-REPORT.md.",
+      "type": "string",
+      "pattern": "^P-[0-9]{3,}$"
+    },
+    "domain-code": {
+      "description": "Code of a domain finding: <skill-id>.<code>.",
+      "$comment": "Owner: core/RUN-REPORT.md; severity of a domain finding with a basis follows PS-EXE-009.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*\\.[a-z0-9][a-z0-9-]*$"
+    },
+    "argv": {
+      "description": "A command as an argv array of non-empty strings, never a shell string. The argv form prevents interpolation, not execution.",
+      "$comment": "Owner: core/EXECUTION-PRINCIPLES.md (PS-EXE-005). Proposed: ADR-0007, ADR-0019.",
+      "type": "array",
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "option": {
+      "description": "One alternative of a decision: a stable machine id, a short label, a one-sentence consequence and trade-off, and the optional canonical value a choice record stores when it is selected (without value, the id is the value).",
+      "$comment": "Owner: core/INTERACTION-PROTOCOL.md for structure (PS-INT-003); core/DECISION-RECORDS.md for canonical values (PS-DEC-011). The id other is reserved for the operator's own answer. Proposed: ADR-0022.",
+      "type": "object",
+      "required": ["id", "label", "summary"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$comment": "PS-INT-003, PS-DEC-010.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]*$",
+          "not": { "const": "other" }
+        },
+        "label": {
+          "$comment": "PS-INT-003.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "summary": {
+          "$comment": "PS-INT-003.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "value": {
+          "$comment": "Any JSON value. PS-DEC-011."
+        }
+      }
+    },
+    "schema-tag-skill-manifest": {
+      "description": "Schema tag of a skill manifest: skill-manifest/<core-version>.",
+      "$comment": "Owner: core/README.md (PS-GEN-007). Proposed: ADR-0015.",
+      "type": "string",
+      "pattern": "^skill-manifest/(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    },
+    "schema-tag-contract": {
+      "description": "Schema tag of an information contract: contract/<core-version>.",
+      "$comment": "Owner: core/README.md (PS-GEN-007). Proposed: ADR-0015.",
+      "type": "string",
+      "pattern": "^contract/(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    },
+    "schema-tag-baseline": {
+      "description": "Schema tag of a baseline: baseline/<core-version>.",
+      "$comment": "Owner: core/README.md (PS-GEN-007). Proposed: ADR-0015.",
+      "type": "string",
+      "pattern": "^baseline/(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    },
+    "schema-tag-decision-record": {
+      "description": "Schema tag of a standalone decision record: decision-record/<core-version>.",
+      "$comment": "Owner: core/README.md (PS-GEN-007). Proposed: ADR-0015.",
+      "type": "string",
+      "pattern": "^decision-record/(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    },
+    "schema-tag-run-report": {
+      "description": "Schema tag of a run report: run-report/<core-version>.",
+      "$comment": "Owner: core/README.md (PS-GEN-007). Proposed: ADR-0015, ADR-0023.",
+      "type": "string",
+      "pattern": "^run-report/(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    }
+  }
+}

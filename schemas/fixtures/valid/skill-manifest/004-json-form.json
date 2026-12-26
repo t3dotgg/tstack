@@ -1,0 +1,72 @@
+{
+  "patstack": "skill-manifest/0.1",
+  "id": "code-review",
+  "version": "0.1.0",
+  "summary": "Evidence-based code review against the repository's review contract.",
+  "lifecycle": {
+    "discover": "core",
+    "bootstrap": "core",
+    "resolve": "core",
+    "persist": "core",
+    "execute": {
+      "steps": "SKILL.md#execution"
+    },
+    "validate": {
+      "steps": "SKILL.md#validation"
+    }
+  },
+  "contracts": [
+    {
+      "contract": "review",
+      "role": "primary",
+      "template": "templates/REVIEW.md"
+    },
+    {
+      "contract": "architecture",
+      "role": "consumed"
+    }
+  ],
+  "topics": [
+    {
+      "topic": "review.verify-command",
+      "kind": "command"
+    },
+    {
+      "topic": "review.max-nits",
+      "kind": "choice",
+      "options": [
+        {
+          "id": "three",
+          "label": "At most three nits",
+          "summary": "Keeps reviews focused on consequential findings.",
+          "value": 3
+        },
+        {
+          "id": "unlimited",
+          "label": "No cap",
+          "summary": "Reports every nit found.",
+          "value": null
+        }
+      ]
+    }
+  ],
+  "reference_standards": [
+    "references/REVIEW.md"
+  ],
+  "effects": "read-only",
+  "tools": [
+    {
+      "id": "diff-scope",
+      "path": "scripts/diff-scope",
+      "summary": "Lists changed files and their owning modules from the version control diff."
+    }
+  ],
+  "verification": [
+    {
+      "id": "canonical-verify",
+      "summary": "Run the repository's canonical verification command.",
+      "required": true,
+      "command_topic": "review.verify-command"
+    }
+  ]
+}
