@@ -125,7 +125,7 @@ Every finding's severity is fixed by its code, or for a conflict by its resoluti
 | `drift` | `version-incompatible` | `blocking` | [GOVERNANCE-DRIFT](GOVERNANCE-DRIFT.md) section 2 |
 | `drift` | `practice-divergence` | `blocking` when the basis is binding with force `must`, otherwise `warning` (PS-EXE-009) | [GOVERNANCE-DRIFT](GOVERNANCE-DRIFT.md) section 2 |
 | `authority` | `untrusted-instruction`, `exception-invalid`, `provisional-unconfirmed` | `warning` | [AUTHORITY](AUTHORITY.md) |
-| `authority` | `no-trusted-revision`, `effects-exceeded`, `context-in-repository` | `blocking` | [AUTHORITY](AUTHORITY.md) |
+| `authority` | `no-trusted-revision`, `effects-exceeded`, `context-in-repository`, `organization-baseline-invalid` | `blocking` | [AUTHORITY](AUTHORITY.md) |
 | `invalid-source` | `schema-invalid`, `yaml-invalid`, `syntax-invalid`, `duplicate-id`, `duplicate-topic`, `unresolved-reference`, `version-incompatible` | `warning` | [KNOWLEDGE-RESOLUTION](KNOWLEDGE-RESOLUTION.md) |
 | `knowledge-gap` | `contract-missing`, `decision-missing`, `correction` | `info` | [GOVERNANCE-DRIFT](GOVERNANCE-DRIFT.md) section 7 (PS-DRF-009) |
 | `conflict` | none; by `resolution`: `blocked` | `blocking` | [AUTHORITY](AUTHORITY.md) (PS-AUT-004) |

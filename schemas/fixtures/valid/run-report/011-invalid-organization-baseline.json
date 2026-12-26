@@ -1,0 +1,126 @@
+{
+  "patstack": "run-report/0.1",
+  "skill": {
+    "id": "code-review",
+    "version": "0.1.0"
+  },
+  "run_id": "run-2026-12-03-011",
+  "operator": "Jane Doe",
+  "evaluation_date": "2026-12-03",
+  "interactive": true,
+  "mode": "raw-bootstrap",
+  "stages": [
+    {
+      "stage": "discover",
+      "status": "blocked"
+    },
+    {
+      "stage": "bootstrap",
+      "status": "skipped",
+      "reason": "upstream-blocked"
+    },
+    {
+      "stage": "resolve",
+      "status": "skipped",
+      "reason": "upstream-blocked"
+    },
+    {
+      "stage": "persist",
+      "status": "skipped",
+      "reason": "upstream-blocked"
+    },
+    {
+      "stage": "execute",
+      "status": "skipped",
+      "reason": "upstream-blocked"
+    },
+    {
+      "stage": "validate",
+      "status": "completed"
+    }
+  ],
+  "sources": [
+    {
+      "path": "skill/code-review:patstack.yaml",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "skill-manifest",
+      "version": "0.1.0"
+    },
+    {
+      "path": "skill/code-review:references/REVIEW.md",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "baseline",
+      "contract": "review",
+      "version": "1.0.0"
+    },
+    {
+      "path": "org/acme-eng:REVIEW.md",
+      "trust": "trusted",
+      "valid": false,
+      "loaded_in": "discover",
+      "kind": "baseline",
+      "contract": "review",
+      "version": "2.3.0"
+    }
+  ],
+  "instructions": [
+    {
+      "id": "I-001",
+      "text": "Review pull request changes against the base branch."
+    }
+  ],
+  "resolved": [],
+  "overridden": [],
+  "questions": [],
+  "writes": [],
+  "proposals": [],
+  "findings": [
+    {
+      "id": "F-001",
+      "kind": "invalid-source",
+      "code": "syntax-invalid",
+      "severity": "warning",
+      "summary": "org/acme-eng:REVIEW.md has a malformed rule label and is excluded.",
+      "evidence": [
+        "org/acme-eng:REVIEW.md, section Rules: [SEC-002] MUTS: is not a rule label",
+        "validation step 6"
+      ]
+    },
+    {
+      "id": "F-002",
+      "kind": "authority",
+      "code": "organization-baseline-invalid",
+      "severity": "blocking",
+      "summary": "An installed organization baseline cannot be read, so the mandates that govern this run are unknown. Repair, update or remove the profile.",
+      "evidence": [
+        "org/acme-eng:REVIEW.md: syntax-invalid (F-001)"
+      ]
+    }
+  ],
+  "verification": [
+    {
+      "check": "canonical-verify",
+      "required": true,
+      "status": "not-run",
+      "evidence": [
+        "execute and the check did not run: discover was blocked (F-002)"
+      ]
+    }
+  ],
+  "blocked_actions": [
+    {
+      "action": "Review the pull request changes",
+      "finding": "F-002"
+    }
+  ],
+  "effects": {
+    "declared": "read-only",
+    "observed": "read-only",
+    "escalation_approved": false
+  },
+  "outcome": "blocked"
+}

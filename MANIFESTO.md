@@ -2,7 +2,7 @@
 
 Pat Stack exists because agentic engineering keeps relearning the same project, asking the same questions, and forgetting the answers. Every session starts from a blank page, every agent improvises its own procedure, and every organization that wants its standards respected has to repeat them by hand. We think the fix is not a better prompt or a bigger catalogue of skills. It is a framework that makes knowledge, procedure and judgment each live where they belong, so that the work itself keeps them current.
 
-This manifesto states what Pat Stack aims for. How the core proposes to achieve each aim is linked beside it. Those mechanisms belong to core 0.1, which is a draft: apart from the document representation and the skill manifest format, every one of them is a proposal, and the open design choices behind them are laid out as architecture decision records (ADRs) awaiting the maintainer's decision ([README, Status](README.md#status)).
+This manifesto states what Pat Stack aims for. How the core proposes to achieve each aim is linked beside it. Those mechanisms belong to core 0.1, which is a draft: apart from the document representation, the skill manifest format and the handling of invalid organization baselines, every one of them is a proposal, and the open design choices behind them are laid out as architecture decision records (ADRs) awaiting the maintainer's decision ([README, Status](README.md#status)).
 
 ## Principles
 

@@ -301,7 +301,7 @@ A document with core version `A.B` is compatible with a core `C.D` when the majo
 | `1.5` | `1.4` | no | Document newer than the core. |
 | `1.4` | `2.0` | no | Different majors. |
 
-What happens to an incompatible artifact depends on what it is. An incompatible skill manifest means the skill and the core it carries disagree, so the run cannot proceed: `discover` is `blocked` with a `drift` finding coded `version-incompatible` (PS-DRF-006). An incompatible document is reported and excluded, or repaired when it is the repository primary contract (PS-KNR-019).
+What happens to an incompatible artifact depends on what it is. An incompatible skill manifest means the skill and the core it carries disagree, so the run cannot proceed: `discover` is `blocked` with a `drift` finding coded `version-incompatible` (PS-DRF-006). An incompatible document is reported and excluded, or repaired when it is the repository primary contract (PS-KNR-019); an incompatible organization baseline also blocks the run (PS-KNR-053).
 
 **PS-PKG-008** [static] The core in force for a run MUST be the version of the core instruction block the skill carries. A document with core version `A.B` MUST be treated as compatible with a core `C.D` if and only if `A = C` and `B <= D`, except that while `A = 0` compatibility MUST require `B = D`. An incompatible skill manifest MUST block the run (`drift/version-incompatible`); incompatible documents are handled by PS-KNR-019. (proposed: ADR-0014, ADR-0015)
 

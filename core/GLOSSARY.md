@@ -154,7 +154,7 @@ Every enumeration below with a `$defs` name in code font is a `$defs` entry of `
 | <a id="enum-write-action"></a>Write action | `write-action` | `create-contract`, `add-item`, `update-item`, `supersede-item`, `update-front-matter` | The kind of knowledge write performed in `persist`; `update-item` changes a `proposed` item (for example answering an open decision), withdraws a rule, or changes a record status allowed by the status graph. | [DECISION-RECORDS](DECISION-RECORDS.md) |
 | <a id="enum-finding-kind"></a>Finding kind | `finding-kind` | `conflict`, `drift`, `authority`, `invalid-source`, `knowledge-gap`, `domain` | Category of a finding. | [RUN-REPORT](RUN-REPORT.md) |
 | <a id="enum-drift-code"></a>Drift code | `drift-code` | `baseline-updated`, `baseline-older`, `baseline-unavailable`, `derived-item-changed`, `expired`, `version-incompatible`, `practice-divergence` | Code of a `drift` finding (see [Finding codes](#finding-codes)). | [GOVERNANCE-DRIFT](GOVERNANCE-DRIFT.md) |
-| <a id="enum-authority-code"></a>Authority code | `authority-code` | `untrusted-instruction`, `exception-invalid`, `provisional-unconfirmed`, `no-trusted-revision`, `effects-exceeded`, `context-in-repository` | Code of an `authority` finding (see [Finding codes](#finding-codes)). | [AUTHORITY](AUTHORITY.md) |
+| <a id="enum-authority-code"></a>Authority code | `authority-code` | `untrusted-instruction`, `exception-invalid`, `provisional-unconfirmed`, `no-trusted-revision`, `effects-exceeded`, `context-in-repository`, `organization-baseline-invalid` | Code of an `authority` finding (see [Finding codes](#finding-codes)). | [AUTHORITY](AUTHORITY.md) |
 | <a id="enum-invalid-source-code"></a>Invalid-source code | `invalid-source-code` | `schema-invalid`, `yaml-invalid`, `syntax-invalid`, `duplicate-id`, `duplicate-topic`, `unresolved-reference`, `version-incompatible` | Code of an `invalid-source` finding (see [Finding codes](#finding-codes)). | [KNOWLEDGE-RESOLUTION](KNOWLEDGE-RESOLUTION.md) |
 | <a id="enum-knowledge-gap-code"></a>Knowledge-gap code | `knowledge-gap-code` | `contract-missing`, `decision-missing`, `correction` | Code of a `knowledge-gap` finding (see [Finding codes](#finding-codes)). | [GOVERNANCE-DRIFT](GOVERNANCE-DRIFT.md) |
 | <a id="enum-severity"></a>Severity | `severity` | `blocking`, `warning`, `info` | Impact of a finding on acceptance of its subject; fixed per code (see [Finding codes](#finding-codes)); skills map any domain scale onto these three. | [RUN-REPORT](RUN-REPORT.md), [EXECUTION-PRINCIPLES](EXECUTION-PRINCIPLES.md) |
@@ -197,6 +197,7 @@ Severity is fixed per code. Each code is defined, with its detection rule, by th
 | `authority` | `no-trusted-revision` | `blocking` | [AUTHORITY](AUTHORITY.md) |
 | `authority` | `effects-exceeded` | `blocking` | [AUTHORITY](AUTHORITY.md) |
 | `authority` | `context-in-repository` | `blocking` | [AUTHORITY](AUTHORITY.md) |
+| `authority` | `organization-baseline-invalid` | `blocking` | [AUTHORITY](AUTHORITY.md) |
 | `invalid-source` | `schema-invalid` | `warning` | [KNOWLEDGE-RESOLUTION](KNOWLEDGE-RESOLUTION.md) |
 | `invalid-source` | `yaml-invalid` | `warning` | [KNOWLEDGE-RESOLUTION](KNOWLEDGE-RESOLUTION.md) |
 | `invalid-source` | `syntax-invalid` | `warning` | [KNOWLEDGE-RESOLUTION](KNOWLEDGE-RESOLUTION.md) |
@@ -210,7 +211,7 @@ Severity is fixed per code. Each code is defined, with its detection rule, by th
 | `conflict` | (no code) | follows `resolution`: `blocked` is `blocking`; `answered` and `deviation` are `info` | [AUTHORITY](AUTHORITY.md) |
 | `domain` | `<skill-id>.<code>` | mapped by the skill onto the three severities within PS-EXE-009: `blocking` only with a binding `must` basis | the skill's `SKILL.md`; [EXECUTION-PRINCIPLES](EXECUTION-PRINCIPLES.md) |
 
-The code `version-incompatible` exists in two kinds with different meanings: as a `drift` code it concerns the skill manifest and blocks the run; as an `invalid-source` code it concerns any other document, which is excluded or repaired (PS-PKG-008, PS-KNR-019).
+The code `version-incompatible` exists in two kinds with different meanings: as a `drift` code it concerns the skill manifest and blocks the run; as an `invalid-source` code it concerns any other document, which is excluded or repaired, and which blocks the run through `organization-baseline-invalid` when it is an organization baseline (PS-PKG-008, PS-KNR-019, PS-KNR-053).
 
 ## Identifier formats
 

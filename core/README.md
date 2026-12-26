@@ -28,7 +28,7 @@ It cites, and never restates:
 
 ## Status
 
-Core 0.1 as a whole is a draft. Apart from what ADR-0006 decides about document representation and ADR-0008 about the skill manifest, it is a proposal: its normative text states what the core would require if the proposed architecture decision records (ADRs) it depends on were approved. Only seven ADRs record decisions:
+Core 0.1 as a whole is a draft. Apart from what ADR-0006 decides about document representation, ADR-0008 about the skill manifest and ADR-0025 about invalid organization baselines, it is a proposal: its normative text states what the core would require if the proposed architecture decision records (ADRs) it depends on were approved. Only eight ADRs record decisions:
 
 | ADR | Decision |
 |---|---|
@@ -39,6 +39,7 @@ Core 0.1 as a whole is a draft. Apart from what ADR-0006 decides about document 
 | [ADR-0005](../docs/adr/0005-tooling-language.md) | Pat Stack's tools are written in TypeScript on Node LTS, and the shared runtime is built before the reference skills. |
 | [ADR-0006](../docs/adr/0006-contract-representation.md) | Information contracts and baselines are Markdown with YAML-subset front matter; in `## Rules`, plain bullets are guidance and labelled ones are rules. |
 | [ADR-0008](../docs/adr/0008-manifest-format.md) | A skill declares its manifest in `patstack.yaml`, with its topics declared and the `resolve` and `persist` stages fixed to the core procedure. |
+| [ADR-0025](../docs/adr/0025-invalid-organization-baselines.md) | An invalid organization baseline blocks the run in `discover`. |
 
 Every other ADR is proposed. Because of ADR-0003, no validator and no behavioural harness exist yet, so no skill can claim conformance to core 0.1 until both exist (PS-CNF-001, [CONFORMANCE](CONFORMANCE.md) section 11). The core version stays `0.x` while any ADR the core depends on is proposed.
 
@@ -108,7 +109,7 @@ Every requirement carries exactly one verification tag, which states how conform
 
 ### Proposed markers
 
-Of the approved ADRs, only ADR-0006 and ADR-0008 settle requirements: those listed in their `## Consequences`, as far as they concern document representation and the skill manifest. Every other normative sentence of core 0.1 is a proposal, whether or not it carries a marker. The proposed marker does not say whether a requirement is proposed; it says which undecided ADRs would change it.
+Of the approved ADRs, only ADR-0006, ADR-0008 and ADR-0025 settle requirements: those listed in their `## Consequences`, as far as they concern document representation, the skill manifest and invalid organization baselines. Every other normative sentence of core 0.1 is a proposal, whether or not it carries a marker. The proposed marker does not say whether a requirement is proposed; it says which undecided ADRs would change it.
 
 **PS-GEN-003** [static] A requirement that depends in any part on a proposed ADR MUST end with the marker `(proposed: ...)` listing every such ADR, comma-separated in ascending order, for example `(proposed: ADR-0009, ADR-0010)`.
 

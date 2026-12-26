@@ -104,4 +104,4 @@ None yet. This section is completed by the maintainer when the ADR is decided.
 
 Requirements whose proposed marker names this ADR:
 
-- PS-KNR-001
+- PS-KNR-001, PS-KNR-053
