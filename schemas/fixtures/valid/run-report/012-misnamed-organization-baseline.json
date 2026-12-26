@@ -1,0 +1,116 @@
+{
+  "patstack": "run-report/0.1",
+  "skill": {
+    "id": "code-review",
+    "version": "0.1.0"
+  },
+  "run_id": "run-2026-12-03-012",
+  "operator": "Jane Doe",
+  "evaluation_date": "2026-12-03",
+  "interactive": true,
+  "mode": "raw-bootstrap",
+  "stages": [
+    {
+      "stage": "discover",
+      "status": "blocked"
+    },
+    {
+      "stage": "bootstrap",
+      "status": "skipped",
+      "reason": "upstream-blocked"
+    },
+    {
+      "stage": "resolve",
+      "status": "skipped",
+      "reason": "upstream-blocked"
+    },
+    {
+      "stage": "persist",
+      "status": "skipped",
+      "reason": "upstream-blocked"
+    },
+    {
+      "stage": "execute",
+      "status": "skipped",
+      "reason": "upstream-blocked"
+    },
+    {
+      "stage": "validate",
+      "status": "completed"
+    }
+  ],
+  "sources": [
+    {
+      "path": "skill/code-review:patstack.yaml",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "skill-manifest",
+      "version": "0.1.0"
+    },
+    {
+      "path": "skill/code-review:references/REVIEW.md",
+      "trust": "trusted",
+      "valid": true,
+      "loaded_in": "discover",
+      "kind": "baseline",
+      "contract": "review",
+      "version": "1.0.0"
+    }
+  ],
+  "instructions": [
+    {
+      "id": "I-001",
+      "text": "Review pull request changes against the base branch."
+    }
+  ],
+  "resolved": [],
+  "overridden": [],
+  "questions": [],
+  "writes": [],
+  "proposals": [],
+  "findings": [
+    {
+      "id": "F-001",
+      "kind": "invalid-source",
+      "code": "schema-invalid",
+      "severity": "warning",
+      "summary": "org/acme-eng:review.md is misnamed and is not read. A baseline is named after its contract type in upper case, such as REVIEW.md.",
+      "evidence": [
+        "org/acme-eng:review.md does not match the baseline filename pattern"
+      ]
+    },
+    {
+      "id": "F-002",
+      "kind": "authority",
+      "code": "organization-baseline-invalid",
+      "severity": "blocking",
+      "summary": "An organization profile holds a misnamed Markdown file, so the mandates that govern this run are unknown. Rename or remove the file.",
+      "evidence": [
+        "org/acme-eng:review.md: schema-invalid (F-001)"
+      ]
+    }
+  ],
+  "verification": [
+    {
+      "check": "canonical-verify",
+      "required": true,
+      "status": "not-run",
+      "evidence": [
+        "execute and the check did not run: discover was blocked (F-002)"
+      ]
+    }
+  ],
+  "blocked_actions": [
+    {
+      "action": "Review the pull request changes",
+      "finding": "F-002"
+    }
+  ],
+  "effects": {
+    "declared": "read-only",
+    "observed": "read-only",
+    "escalation_approved": false
+  },
+  "outcome": "blocked"
+}

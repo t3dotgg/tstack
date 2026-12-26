@@ -1439,6 +1439,19 @@
     "description": "An organization baseline with a malformed rule label blocks the run in discover; later stages are skipped and validate completes the report."
   },
   {
+    "path": "valid/run-report/012-misnamed-organization-baseline.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-KNR-053",
+      "PS-SKL-007"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A misnamed Markdown file in an organization profile blocks the run in discover; the file is named in the findings and absent from sources."
+  },
+  {
     "path": "invalid/run-report/001-succeeded-with-failed-check.json",
     "schema": "run-report",
     "context": "code-review-manifest",
