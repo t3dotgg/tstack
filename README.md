@@ -17,7 +17,7 @@ The principles behind the framework are in [MANIFESTO.md](MANIFESTO.md).
 Pat Stack is in its foundation phase, and nothing here is ready to use as a runtime.
 
 - **Core 0.1 is a draft.** All of its normative text is a proposal. Each requirement that depends on an open design choice ends with a marker naming the proposed architecture decision record (ADR) that would settle it, for example `(proposed: ADR-0009)`.
-- **Only three ADRs record decisions:** [ADR-0001](docs/adr/0001-licence.md) (licence), [ADR-0002](docs/adr/0002-quarantine-tstack-prior-art.md) (quarantine of the forked tstack skills) and [ADR-0003](docs/adr/0003-specification-only-foundation.md) (a specification-only foundation). ADR-0004 to ADR-0024 are proposals waiting for the maintainer.
+- **Only four ADRs record decisions:** [ADR-0001](docs/adr/0001-licence.md) (licence), [ADR-0002](docs/adr/0002-quarantine-tstack-prior-art.md) (quarantine of the forked tstack skills), [ADR-0003](docs/adr/0003-specification-only-foundation.md) (a specification-only foundation) and [ADR-0005](docs/adr/0005-tooling-language.md) (TypeScript tooling, built before the reference skills). ADR-0004 and ADR-0006 to ADR-0024 are proposals waiting for the maintainer.
 - **This phase ships specifications, JSON Schemas and example fixtures only** (ADR-0003). No validator, resolver, installer or behavioural harness is committed.
 - **No skill can claim conformance to core 0.1** until a validator and a behavioural harness exist ([CONFORMANCE section 11](core/CONFORMANCE.md#11-what-this-phase-does-not-ship-and-its-consequence)). The `skills/` directory is accordingly empty.
 

@@ -2,8 +2,8 @@
 patstack: decision-record/0.1
 id: ADR-0005
 kind: choice
-status: proposed
-origin: drafted
+status: approved
+origin: asked
 title: Tooling language
 topic: patstack.tooling-language
 statement: >-
@@ -41,16 +41,20 @@ rationale: >-
   mature and most widely adopted implementations on Node, which gives the
   largest pool of contributors and adopters who can run and audit them. Go is
   the honest alternative if a zero-runtime binary matters more.
+selected: typescript-node
+value: typescript-node
 assumptions:
   - The JSON Schemas stay the source of truth, whatever language validates them.
   - Adopters who run Pat Stack tools can install a Node LTS runtime.
+approved_by: Patrick Chouinard
+approved_on: "2026-12-25"
 ---
 
 # ADR-0005: Tooling language
 
 ## Status
 
-Proposed on 2026-12-03. Drafted by an agent (`origin: drafted`); awaiting a decision by the maintainer ([process](README.md#process)).
+Approved on 2026-12-25 by Patrick Chouinard. Proposed on 2026-12-03 as an agent's draft; the maintainer answered both of its questions, so the record carries `origin: asked` ([process](README.md#process)). Not superseded.
 
 ## Context
 
@@ -71,7 +75,7 @@ The preference settles the toolchain within each language. This ADR therefore as
 
 ### Sequencing question carried by this ADR
 
-The language matters only once tooling is built, so this ADR also carries the open question of when it is built relative to the reference skills (open question Q10 in [the ADR index](README.md#open-questions-for-the-maintainer)).
+The language matters only once tooling is built, so this ADR also carries the question of when it is built relative to the reference skills (question Q10 in [the ADR index](README.md#answered-questions)).
 
 - INTENT s.14 orders Phase 2, the shared runtime (discovery, manifest and contract validation, resolution, version and drift detection), before Phase 3, the reference skills `code-review`, `grill-with-me` and `architecture`. INTENT s.16 says the next implementation phase should use those skills to prove the framework, which can be read as starting them first.
 - Without a validator and a resolver, a run establishes validity and resolution by following the procedure in the core instruction block, so it cannot meet PS-EXE-002, and no skill can claim conformance ([`core/EXECUTION-PRINCIPLES.md`](../../core/EXECUTION-PRINCIPLES.md) section 3; [`core/CONFORMANCE.md`](../../core/CONFORMANCE.md) section 11).
@@ -114,15 +118,18 @@ Option A. The two primitives the tools depend on have their most mature and most
 
 ## Decision
 
-None yet. This section is completed by the maintainer when the ADR is decided.
+Decided by Patrick Chouinard on 2026-12-25, as recommended on both questions:
+
+- **Tooling language:** option A (`typescript-node`), including the recorded departure from FE-15.
+- **Sequencing:** option A. Reference-skill work waits: the shared runtime of INTENT Phase 2 (validation, resolution, drift detection) is built before the reference skills of Phase 3.
 
 ## Consequences
 
 - The phase that first commits tooling creates `tools/` ([ADR-0004](0004-repository-layout.md)) in the chosen language, with one canonical verification command.
 - No requirement area changes: PS-EXE-011 fixes tool conventions independently of language, and the schemas under `schemas/` are unchanged by this choice.
-- `core/CONFORMANCE.md` section 11 records the tooling language as open; until a validator and a harness exist in the chosen language, no skill can claim core 0.1 conformance (PS-CNF-001).
-- The answer to the sequencing question decides whether the first package under `skills/` waits for the validator and resolver (option A) or is written alongside them (option B); until it is answered, the core and `skills/README.md` place the reference skills in INTENT Phase 3, after the Phase 2 shared runtime.
+- `core/CONFORMANCE.md` section 11 records both decisions; until a validator and a harness exist in the chosen language, no skill can claim core 0.1 conformance (PS-CNF-001).
+- The first package under `skills/` waits for the validator and resolver; the core and `skills/README.md` place the reference skills in INTENT Phase 3, after the Phase 2 shared runtime.
 
 ## Dependent requirements
 
-None. No requirement carries a proposed marker naming this ADR.
+None. This ADR is approved, and no requirement carried a proposed marker naming it.

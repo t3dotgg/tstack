@@ -2,7 +2,7 @@
 
 This directory records the decisions that shape Pat Stack, and the proposals still waiting for one. Each ADR is a Markdown file whose front matter is a decision record in the format of [`core/DECISION-RECORDS.md`](../../core/DECISION-RECORDS.md), so the framework's own decisions use the same structure it asks skills to use. Each ADR also follows the interaction protocol ([`core/INTERACTION-PROTOCOL.md`](../../core/INTERACTION-PROTOCOL.md)): it searches existing answers first, presents at least two viable options, recommends one with a rationale, and leaves room for an option the maintainer describes.
 
-Only ADR-0001 to ADR-0003 are decisions. Every other ADR is a proposal, and the whole of core 0.1 is a draft proposal: no normative sentence in it has been decided. A requirement that depends in any part on a proposed ADR ends with a proposed marker naming those ADRs ([`core/README.md`](../../core/README.md), PS-GEN-003); the marker shows which decision would change the requirement, not whether the requirement is a proposal. The core stays at version `0.x` while any ADR it depends on is proposed.
+Only ADR-0001 to ADR-0003 and ADR-0005 are decisions. Every other ADR is a proposal, and the whole of core 0.1 is a draft proposal: no normative sentence in it has been decided. A requirement that depends in any part on a proposed ADR ends with a proposed marker naming those ADRs ([`core/README.md`](../../core/README.md), PS-GEN-003); the marker shows which decision would change the requirement, not whether the requirement is a proposal. The core stays at version `0.x` while any ADR it depends on is proposed.
 
 To start a new ADR, copy [the template](0000-template.md).
 
@@ -14,7 +14,7 @@ To start a new ADR, copy [the template](0000-template.md).
 | [ADR-0002](0002-quarantine-tstack-prior-art.md) | Quarantine of tstack prior art | Approved | `patstack.quarantine-tstack-prior-art` | 2026-12-03 |
 | [ADR-0003](0003-specification-only-foundation.md) | Specification-only foundation | Approved | `patstack.specification-only-foundation` | 2026-12-03 |
 | [ADR-0004](0004-repository-layout.md) | Repository layout | Proposed | `patstack.repository-layout` | 2026-12-03 |
-| [ADR-0005](0005-tooling-language.md) | Tooling language | Proposed | `patstack.tooling-language` | 2026-12-03 |
+| [ADR-0005](0005-tooling-language.md) | Tooling language | Approved | `patstack.tooling-language` | 2026-12-25 |
 | [ADR-0006](0006-contract-representation.md) | Contract representation | Proposed | `patstack.contract-representation` | 2026-12-03 |
 | [ADR-0007](0007-decision-record-placement.md) | Decision record placement | Proposed | `patstack.decision-record-placement` | 2026-12-03 |
 | [ADR-0008](0008-manifest-format.md) | Manifest format | Proposed | `patstack.manifest-format` | 2026-12-03 |
@@ -39,7 +39,7 @@ The date is the date of the current status: the proposal date for a proposed ADR
 
 ## Open questions for the maintainer
 
-Every open question of the foundation is carried by an ADR; none exists only in conversation or in an uncommitted document. These are the ones where the maintainer's own circumstances or preferences decide the answer.
+Question numbers are never reused, so gaps are questions already [answered](#answered-questions). Every open question of the foundation is carried by an ADR; none exists only in conversation or in an uncommitted document. These are the ones where the maintainer's own circumstances or preferences decide the answer.
 
 | # | Question | Options | Recommended | ADR |
 |---|---|---|---|---|
@@ -47,12 +47,17 @@ Every open question of the foundation is carried by an ADR; none exists only in 
 | Q2 | How strict is the trusted revision? | A unattended runs read only the trusted revision, interactive runs ask once per run whether to use working-tree edits of Pat Stack documents; B working tree always trusted; C trusted revision only, always; D trusted revision only when unattended, working tree silently trusted when interactive | A: CI behaves like a reviewer that never reads a pull request's own `REVIEW.md`, and locally the operator makes one explicit, recorded choice | [ADR-0011](0011-trusted-revision.md) |
 | Q3 | Where do exceptions to organization mandates live? | A repository contract, valid only from the trusted revision, made `approved` only by a merged human edit, approver named by the organization (an accountability label; branch protection is the real control); B organization profile only; C signed records; D organization registry referenced by id from the repository | A, or D if the organizations involved want every waiver held centrally | [ADR-0012](0012-exceptions.md) |
 | Q4 | Where do repository decision records sit? | A fenced blocks in the contract body; B front matter array; C one file per record | A; revisit if a contract passes roughly 50 records | [ADR-0007](0007-decision-record-placement.md) |
-| Q5 | Which tooling language for the next phase? | A TypeScript on Node LTS; B Python with uv; C Go | A, with C if adopters must not need a runtime | [ADR-0005](0005-tooling-language.md) |
 | Q6 | Does the maintainer work for several organizations on one machine, and which profiles apply where? | A every installed profile applies to every run; B selection through the run context; C a per-repository selection file in the user root | A if no; C if yes | [ADR-0024](0024-profile-applicability.md) |
 | Q7 | One core version for everything, or separate document-format versions, and which schema namespace? | A one `MAJOR.MINOR` core version, exact minor in 0.x, `urn:patstack:schema:<stem>:<core-version>`; D separate format versions; E a domain or repository URL the maintainer controls for `$id` | A now; D if lockstep upgrades bite; E when a domain exists | [ADR-0015](0015-versioning-and-compatibility.md) |
 | Q8 | Do repository `AGENTS.md` and `CLAUDE.md` carry any authority? | A no, observation only, importable through bootstrap (hosts still inject them); B yes, as `project`; C user-level ones as `preference` | A | [ADR-0020](0020-host-memory-files.md) |
 | Q9 | Must the user root (personal preferences) be a version-control working copy? | A optional; E required | A | [ADR-0009](0009-knowledge-locations-and-discovery.md) |
-| Q10 | Does reference-skill work wait for a validator and resolver? | A wait: build the shared runtime of INTENT Phase 2 (validation, resolution, drift detection) before the reference skills of Phase 3, in the order of INTENT s.14; B build the reference skills alongside the runtime, accepting that none can claim conformance until it exists | A | [ADR-0005](0005-tooling-language.md) |
+
+### Answered questions
+
+| # | Question | Answer | ADR |
+|---|---|---|---|
+| Q5 | Which tooling language for the next phase? | TypeScript on Node LTS | [ADR-0005](0005-tooling-language.md) |
+| Q10 | Does reference-skill work wait for a validator and resolver? | Yes: the shared runtime of INTENT Phase 2 comes before the reference skills of Phase 3 | [ADR-0005](0005-tooling-language.md) |
 
 ## Process
 

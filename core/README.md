@@ -28,13 +28,14 @@ It cites, and never restates:
 
 ## Status
 
-The whole of core 0.1 is a draft proposal. Its normative text states what the core would require if the proposed architecture decision records (ADRs) it depends on were approved. Only three ADRs record decisions:
+The whole of core 0.1 is a draft proposal. Its normative text states what the core would require if the proposed architecture decision records (ADRs) it depends on were approved. Only four ADRs record decisions:
 
 | ADR | Decision |
 |---|---|
 | [ADR-0001](../docs/adr/0001-licence.md) | The project is distributed under the MIT licence with a dual copyright notice. |
 | [ADR-0002](../docs/adr/0002-quarantine-tstack-prior-art.md) | The forked tstack skills are quarantined, untouched, under `reference/tstack/` as non-conforming prior art; `skills/` is reserved for conforming skills. |
 | [ADR-0003](../docs/adr/0003-specification-only-foundation.md) | This phase ships specifications, JSON Schemas and example fixtures only; no executable tooling is committed. |
+| [ADR-0005](../docs/adr/0005-tooling-language.md) | Pat Stack's tools are written in TypeScript on Node LTS, and the shared runtime is built before the reference skills. |
 
 Every other ADR is proposed. Because of ADR-0003, no validator and no behavioural harness exist yet, so no skill can claim conformance to core 0.1 until both exist (PS-CNF-001, [CONFORMANCE](CONFORMANCE.md) section 11). The core version stays `0.x` while any ADR the core depends on is proposed.
 
@@ -104,7 +105,7 @@ Every requirement carries exactly one verification tag, which states how conform
 
 ### Proposed markers
 
-Because only ADR-0001 to ADR-0003 are decisions, every normative sentence of core 0.1 is a proposal. The proposed marker does not say whether a requirement is proposed; it says which ADR decisions would change it.
+Because only ADR-0001 to ADR-0003 and ADR-0005 are decisions, and ADR-0005 changes no requirement, every normative sentence of core 0.1 is a proposal. The proposed marker does not say whether a requirement is proposed; it says which ADR decisions would change it.
 
 **PS-GEN-003** [static] A requirement that depends in any part on a proposed ADR MUST end with the marker `(proposed: ...)` listing every such ADR, comma-separated in ascending order, for example `(proposed: ADR-0006, ADR-0010)`.
 
@@ -250,7 +251,6 @@ Each row names a proposed ADR and the requirement areas in which at least one re
 | ADR | Title | Areas with marked requirements |
 |---|---|---|
 | [ADR-0004](../docs/adr/0004-repository-layout.md) | Repository layout | None directly; repository structure outside the core |
-| [ADR-0005](../docs/adr/0005-tooling-language.md) | Tooling language | None directly; future validators and harness |
 | [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | `GEN`, `PKG`, `CNT`, `KNR`, `BST`, `DRF` |
 | [ADR-0007](../docs/adr/0007-decision-record-placement.md) | Decision record placement | `CNT`, `DEC`, `EXE` |
 | [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | `PKG`, `KNR`, `INT`, `BST`, `EXE`, `CNF` |
