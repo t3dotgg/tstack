@@ -186,7 +186,7 @@ Every record says how it came to exist (`origin`), and a record adopted from a b
 | `observed` | Discovery saw the project doing it; observed practice is evidence, never policy by itself. | `proposed` (PS-BST-005) |
 | `drafted` | An agent drafted it as a proposal nobody has answered yet, such as an agent-drafted ADR or exception. | `proposed` |
 
-`derived_from` names the baseline item a record adopted, by item reference, and the version of that baseline at adoption: `{ref: "team/platform:TECH-STACK.md#PLT-010", version: "1.4.0"}`. Every record a bootstrap proposal adopts from a baseline record carries it (PS-BST-004). It is what lets a later change to the source item be reported as `derived-item-changed` drift rather than go unnoticed ([GOVERNANCE-DRIFT](GOVERNANCE-DRIFT.md) section 2). A repository record never derives from a `must` item of an organization profile, which applies through the profile itself (PS-CNT-009).
+`derived_from` names the baseline item a record adopted, by item reference, and the version of that baseline at adoption: `{ref: "team/platform:TECH-STACK.md#PLT-010", version: "1.4.0"}`. Every record a bootstrap proposal adopts from a baseline record carries it (PS-BST-004). It is what lets a later change to the source item be reported as `derived-item-changed` drift rather than go unnoticed ([GOVERNANCE-DRIFT](GOVERNANCE-DRIFT.md) section 2). A repository record never adopts a `must` item of an organization profile, which applies through the profile itself (PS-CNT-009); a record whose source item later becomes one is revoked and keeps its `derived_from` as history ([GOVERNANCE-DRIFT](GOVERNANCE-DRIFT.md) section 5).
 
 ## 7. Exceptions
 

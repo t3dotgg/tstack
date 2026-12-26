@@ -163,7 +163,7 @@ Consequences:
 
 ## 10. Findings and their basis
 
-A finding has a `basis` when it asserts that a specific item is violated or diverged from: a domain finding that a change breaks `REV-002`, a `practice-divergence` finding against an organization rule. The basis is an item reference; `basis_authority` and `basis_force` record the item's authority level (from the authority-by-source table, PS-AUT-002) and its force.
+A finding has a `basis` when it asserts that a specific item is violated or diverged from: a domain finding that a change breaks `REV-002`, a `practice-divergence` finding against an organization rule. The basis is an item reference or, when the violated item belongs to a proposal that applies for this run only (PS-BST-009), a proposal item reference such as `task:P-001#REV-002`; `basis_authority` and `basis_force` record the item's authority level (from the authority-by-source table, PS-AUT-002) and its force.
 
 Severity describes the impact of a finding on the acceptance of its subject (the change under review, the design under discussion). It is not the run's outcome: the outcome is derived from stages, required checks and blocked actions (PS-SKL-008), never from severity. A `blocking` finding with a basis says "this subject is not acceptable under binding policy"; it does not stop the run.
 

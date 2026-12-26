@@ -365,7 +365,7 @@ An information contract references an organization's mandatory items; it never c
 
 An information contract can adopt a baseline's non-mandatory item as its own decision: a `choice` or `command` record that carries `derived_from`, naming the baseline item and the baseline version it came from ([DECISION-RECORDS](DECISION-RECORDS.md) section 6). The adopted record then binds the project as its own policy, and a later change to the source item is reported as `derived-item-changed` drift.
 
-"Copies" in PS-CNT-009 covers a repository record whose `derived_from` names a `must` item of an organization profile, and a repository rule that repeats one verbatim (CHK-030).
+"Copies" in PS-CNT-009 covers a `proposed` or `approved`, unexpired repository record whose `derived_from` names a `must` item of an organization profile, and a repository rule that repeats one verbatim (CHK-030). A rejected, superseded, revoked or expired record is history: it keeps its `derived_from`, even when the source item has since become a `must` item, and is not a copy.
 
 **PS-CNT-009** [static] A repository information contract MUST NOT copy a `must` item of an organization profile; it references the baseline through `baselines[]`. (proposed: ADR-0006)
 

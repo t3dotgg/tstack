@@ -425,6 +425,31 @@
     "description": "An unquoted approved_on date is a string under YAML 1.2 and passes the date pattern."
   },
   {
+    "path": "valid/contract/009-pending-supersession.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-004"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A proposed record supersedes an approved one; the supersession is pending, so the approved record has no superseded_by."
+  },
+  {
+    "path": "valid/contract/010-derived-record-history.md",
+    "schema": "contract",
+    "context": "team-platform",
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-BST-004",
+      "PS-DEC-004"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "The team baseline moved from 1.4.0 to 1.5.0: an approved record whose source item is unchanged keeps its adoption version, and a revoked record keeps a reference to a removed item."
+  },
+  {
     "path": "invalid/contract/001-no-front-matter.md",
     "schema": "contract",
     "context": null,
@@ -760,6 +785,20 @@
       "informative": true
     },
     "description": "The reserved contract type agents."
+  },
+  {
+    "path": "invalid/contract/023-unreciprocated-supersession.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-028"
+    ],
+    "requirements": [
+      "PS-DEC-004"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "An approved record supersedes a record that does not name it in superseded_by."
   },
   {
     "path": "valid/baseline/001-organization-review.md",
@@ -1337,6 +1376,19 @@
     ],
     "evaluation_date": "2026-12-03",
     "description": "A bootstrap proposal answered task-only: nothing written, resolutions cite proposal items with authority instruction."
+  },
+  {
+    "path": "valid/run-report/010-task-only-blocking-finding.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-EXE-009",
+      "PS-BST-009"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A blocking finding whose basis is a must item of a proposal accepted task-only."
   },
   {
     "path": "invalid/run-report/001-succeeded-with-failed-check.json",

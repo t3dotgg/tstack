@@ -104,10 +104,10 @@ Every valid fixture is schema-valid and fails no check. Every invalid fixture te
 | Schema | Valid | Invalid | Highlights |
 |---|---|---|---|
 | `skill-manifest` | 4 | 15 | The `code-review` manifest (`valid/skill-manifest/002-code-review.yaml`, the manifest every run report fixture is checked against); an `interaction` block (PS-SKL-010); `persist` with steps (PS-PKG-014); two schema-valid manifests that fail CHK-005 and CHK-009 with CHK-014 |
-| `contract` | 8 | 22 | CRLF line endings, `###` subheadings in `## Rules` and a withdrawn rule (valid); eight extraction-grammar violations (BOM, unclosed front matter, tilde fence, decision block in a list or a blockquote, rule continuation, `*` bullet, nested rule) failing CHK-019; self-declared authority and scope; the banned status `accepted` |
+| `contract` | 10 | 23 | A pending supersession, and derived records kept as history (valid); a settled supersession without its back-reference (CHK-028); CRLF line endings, `###` subheadings in `## Rules` and a withdrawn rule (valid); eight extraction-grammar violations (BOM, unclosed front matter, tilde fence, decision block in a list or a blockquote, rule continuation, `*` bullet, nested rule) failing CHK-019; self-declared authority and scope; the banned status `accepted` |
 | `baseline` | 2 | 4 | An organization baseline with `exception_approvers` and a reference standard; a record without `force` (CHK-034) |
 | `decision-record` | 10 | 14 | Proposed and approved ADR front matter, copied from ADR-0008 and ADR-0001; an option with a canonical `value`; a shell-string command; two schema-valid records that fail CHK-027 |
-| `run-report` | 9 | 11 | Partial blocking, the single `patstack.provisional` question in `discover`, an approval with `answer.excluded`, a repository command approved in `validate`, a bootstrap proposal accepted `task-only`; five schema-valid reports that fail CHK-040, CHK-042, CHK-044 or CHK-045 |
+| `run-report` | 10 | 11 | Partial blocking, the single `patstack.provisional` question in `discover`, an approval with `answer.excluded`, a repository command approved in `validate`, a bootstrap proposal accepted `task-only`, and a blocking finding based on one of its items; five schema-valid reports that fail CHK-040, CHK-042, CHK-044 or CHK-045 |
 
 The names and people in fixtures (`acme-eng`, Jane Doe, Alex Martin) are invented, except in the two ADR fixtures: `valid/decision-record/006-adr-proposed.yaml` and `valid/decision-record/008-adr-approved.yaml` are copies of the front matter of [ADR-0008](../docs/adr/0008-manifest-format.md) and [ADR-0001](../docs/adr/0001-licence.md). When either ADR's front matter changes, its fixture changes with it.
 
@@ -118,6 +118,7 @@ A fixture whose expected result depends on more than its own file names a contex
 | Context | Contents | Used by |
 |---|---|---|
 | `org-acme-eng` | `user/profiles/organization/acme-eng/REVIEW.md`: an organization `review` baseline, version `2.3.0`, with three rules, two `must` records and `exception_approvers: [Alex Martin]`; `context.json` with evaluation date `2026-12-03` | `valid/contract/004-with-exception.md` (CHK-031), `invalid/contract/010-copied-mandatory.md` (CHK-030) |
+| `team-platform` | `user/profiles/team/platform/REVIEW.md`: a team `review` baseline, version `1.5.0`, with one `should` record; `context.json` with evaluation date `2026-12-03` | `valid/contract/010-derived-record-history.md` (CHK-030) |
 | `code-review-manifest` | `manifest/patstack.yaml`: the manifest of `valid/skill-manifest/002-code-review.yaml`; `context.json` with evaluation date `2026-12-03` | Every run report fixture (CHK-041 and CHK-047 compare the report with the manifest) |
 
 ## EXPECTATIONS.json
@@ -179,7 +180,7 @@ ADR-0003 forbids committing tooling in this phase, not using it, so the fixtures
 1. Every schema was checked against the draft 2020-12 metaschema, and every `$ref` was resolved through a registry preloaded with the six URNs.
 2. YAML fixtures and front matter were parsed with a YAML 1.2 core-schema parser configured to reject duplicate keys, with anchors, aliases, tags, merge keys, multi-document streams and non-string keys rejected on top. Markdown fixtures were split by a throwaway implementation of the extraction grammar.
 3. Every fixture was validated with a Python draft 2020-12 validator, and the schema results were cross-checked with a second, JavaScript draft 2020-12 validator compiling every pattern as a Unicode ECMA-262 regular expression; the two agreed on every fixture.
-4. The checks in the table above were run by a throwaway script on every fixture, and both `schema_valid` and `failed_checks` matched `EXPECTATIONS.json` for all 99 fixtures. The script was itself tested by mutating valid fixtures and confirming that the expected checks fail.
+4. The checks in the table above were run by a throwaway script on every fixture, and both `schema_valid` and `failed_checks` matched `EXPECTATIONS.json` for the initial 99 fixtures. The script was itself tested by mutating valid fixtures and confirming that the expected checks fail. For the four fixtures added in review (`valid/contract/009` and `010`, `invalid/contract/023`, `valid/run-report/010`), `schema_valid` was confirmed the same way, a throwaway script ran CHK-024, CHK-025, CHK-026, CHK-028 and CHK-030 on the contracts, and the remaining checks were established by inspection.
 
 The exact commands, tool versions and output summary are recorded in the pull request description that introduced the fixtures. None of this is a Pat Stack validator: no skill can claim core 0.1 conformance until a validator and a behavioural harness exist (PS-CNF-001, ADR-0003).
 

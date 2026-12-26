@@ -236,7 +236,7 @@ Validation runs the steps below in order and stops at the first failure. The cod
 | 7 | Each `patstack-decision` block is one YAML-subset mapping, then validates as a decision record (PS-CNT-006, PS-DEC-001). | `yaml-invalid`, then `schema-invalid` |
 | 8a | Item ids are unique within the document across rules and records (PS-CNT-005). | `duplicate-id` |
 | 8b | At most one record per topic is `approved` and unexpired at the evaluation date (PS-DEC-005). | `duplicate-topic` |
-| 8c | Every `supersedes` and `superseded_by` resolves within the document and the pair is reciprocal (PS-DEC-004). | `unresolved-reference` |
+| 8c | Every `supersedes` and `superseded_by` resolves within the document and the pair is reciprocal, except that the `supersedes` of a `proposed` record is pending and needs no `superseded_by` (PS-DEC-004). | `unresolved-reference` |
 | 8d | The remaining structural rules of the format: required headings and no `{{` placeholder in an approved contract (PS-CNT-003, PS-CNT-011); every record topic's prefix equals the document's `contract` (PS-DEC-005); `recommended`, `selected` and `value` agree with `options` (PS-DEC-010, PS-DEC-011); every baseline record states `force` (PS-CNT-014). | `schema-invalid` |
 
 The version check (step 4) precedes schema validation (step 5) so that a document written for a newer core is reported as incompatible, not as malformed.
@@ -254,7 +254,7 @@ This table is owned here. Every `invalid-source` finding has severity `warning` 
 | `syntax-invalid` | The document violates the extraction grammar: encoding, front matter delimiters, line structure, fences or rule lines (steps 1 and 6). | `warning` |
 | `duplicate-id` | Two items in the document share an item id (step 8a). | `warning` |
 | `duplicate-topic` | More than one record for a topic is `approved` and unexpired (step 8b). | `warning` |
-| `unresolved-reference` | A supersession reference does not resolve within the document or is not reciprocal (step 8c). | `warning` |
+| `unresolved-reference` | A supersession reference does not resolve within the document, or a settled supersession is not reciprocal (step 8c). | `warning` |
 | `version-incompatible` | The document's core version is incompatible with the core in force (step 4); a primary contract goes to bootstrap repair, any other document is excluded (PS-KNR-019). | `warning` |
 
 ### 7.3 Exclusion

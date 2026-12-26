@@ -121,7 +121,7 @@ You are running a Pat Stack skill. Follow these instructions in every run of it,
    - Step 7: each `patstack-decision` block is one YAML-subset mapping (`yaml-invalid`), then a valid decision record (`schema-invalid`) (PS-CNT-006, PS-DEC-001).
    - Step 8a: item ids are unique in the document across rules and records: `duplicate-id` (PS-CNT-005).
    - Step 8b: at most one record per topic is `approved` and unexpired at the evaluation date: `duplicate-topic` (PS-DEC-005).
-   - Step 8c: every `supersedes` and `superseded_by` resolves within the document, and each pair is reciprocal: `unresolved-reference` (PS-DEC-004).
+   - Step 8c: every `supersedes` and `superseded_by` resolves within the document, and each pair is reciprocal, except that the `supersedes` of a `proposed` record is pending and needs no `superseded_by`: `unresolved-reference` (PS-DEC-004).
    - Step 8d: required headings present; no `{{` placeholder in an approved contract; every record topic's prefix equals the document's `contract`; `recommended`, `selected` and `value` agree with `options`; every baseline record states `force`: `schema-invalid` (PS-CNT-003, PS-CNT-011, PS-DEC-005, PS-DEC-010, PS-DEC-011, PS-CNT-014).
 9. List every consulted source in `sources` with its path token, trust and validity: a provisional working-tree version as a second entry, observation files with trust `untrusted` (PS-KNR-003, PS-KNR-052).
 10. When any organization or team profile provides a baseline for a contract type, do not load the skill's reference standard for that type (PS-KNR-012). Of an organization baseline whose type the manifest does not declare, only the `must` items are effective: they constrain `execute`, resolve no topic and trigger no question (PS-KNR-016).
@@ -313,7 +313,7 @@ Offered, not persisted:
 Proposals:
 - <P-id> <scope> [<target>]: <summary>
 Findings:
-- <F-id> <severity> <kind>[/<code>]: <summary> [(basis <item reference>)]
+- <F-id> <severity> <kind>[/<code>]: <summary> [(basis <item or proposal item reference>)]
 Verification evidence:
 - <check>[ (required)]: <status> (<exit code, signal or reason>[; <source item reference>, approved in <Q-id>])
 Blocked actions:

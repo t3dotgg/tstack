@@ -161,7 +161,7 @@ Offered, not persisted:
 Proposals:
 - <P-id> <scope> [<target>]: <summary>
 Findings:
-- <F-id> <severity> <kind>[/<code>]: <summary> [(basis <item reference>)]
+- <F-id> <severity> <kind>[/<code>]: <summary> [(basis <item or proposal item reference>)]
 Verification evidence:
 - <check>[ (required)]: <status> (<exit code, signal or reason>[; <source item reference>, approved in <Q-id>])
 Blocked actions:

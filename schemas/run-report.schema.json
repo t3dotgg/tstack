@@ -687,8 +687,11 @@
           "$ref": "urn:patstack:schema:common:0.1#/$defs/severity"
         },
         "basis": {
-          "$comment": "The item the finding rests on. PS-EXE-009.",
-          "$ref": "urn:patstack:schema:common:0.1#/$defs/item-ref"
+          "$comment": "The item the finding rests on: an item reference, or a proposal item reference when the item applies task-only. Task tokens are not items. PS-EXE-009, PS-BST-009, PS-RPT-004.",
+          "anyOf": [
+            { "$ref": "urn:patstack:schema:common:0.1#/$defs/item-ref" },
+            { "$ref": "urn:patstack:schema:common:0.1#/$defs/proposal-item-ref" }
+          ]
         },
         "basis_authority": {
           "$comment": "Authority of the basis in this run. PS-EXE-009, PS-AUT-002.",
