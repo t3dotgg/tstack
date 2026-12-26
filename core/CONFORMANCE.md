@@ -683,7 +683,7 @@ This phase ships specifications, JSON Schemas and fixtures only (ADR-0003, appro
 - executable scenario fixtures, which move to `conformance/` in a later phase (ADR-0004);
 - a `tools/` directory, so CHK-067 is not yet applicable.
 
-The tooling language is an open question (ADR-0005), and so is whether work on the reference skills of INTENT Phase 3 waits for the validator and resolver of the Phase 2 shared runtime (ADR-0005).
+The tools will be written in TypeScript on Node LTS, and work on the reference skills of INTENT Phase 3 waits for the validator and resolver of the Phase 2 shared runtime (ADR-0005, approved).
 
 The consequence is stated once, here, and cited elsewhere: **no skill can claim conformance to core 0.1 until both a validator and a harness exist** (PS-CNF-001). Fixtures are verified meanwhile by the manual procedure of section 3.5, which supports review of the schemas but no claim. Core operations in 0.x may use any conforming validator the operator supplies (section 3.3; [EXECUTION-PRINCIPLES](EXECUTION-PRINCIPLES.md) section 3).
 
@@ -815,7 +815,7 @@ The second fixture validates against its schema, because the `rel-path` pattern 
 | [ADR-0002](../docs/adr/0002-quarantine-tstack-prior-art.md) | Quarantine of tstack prior art | Approved |
 | [ADR-0003](../docs/adr/0003-specification-only-foundation.md) | Specification-only foundation | Approved |
 | [ADR-0004](../docs/adr/0004-repository-layout.md) | Repository layout | Proposed |
-| [ADR-0005](../docs/adr/0005-tooling-language.md) | Tooling language | Proposed |
+| [ADR-0005](../docs/adr/0005-tooling-language.md) | Tooling language | Approved |
 | [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Proposed |
 | [ADR-0018](../docs/adr/0018-behavioural-evaluation.md) | Behavioural evaluation | Proposed |
 | [ADR-0019](../docs/adr/0019-run-context-and-unattended-runs.md) | Run context and unattended runs | Proposed |

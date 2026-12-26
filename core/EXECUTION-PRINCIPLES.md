@@ -194,7 +194,7 @@ This is the only place Pat Stack states rules about secrets; other documents cit
 
 ## 13. Conventions for future Pat Stack tools
 
-No Pat Stack tool exists in this phase (ADR-0003); the repository layout reserves `tools/` for the phase that builds them (ADR-0004), and their language is an open proposal (ADR-0005). These conventions bind those tools whatever their language, so that their results are evidence a run report can cite.
+No Pat Stack tool exists in this phase (ADR-0003); the repository layout reserves `tools/` for the phase that builds them (ADR-0004), and their language is TypeScript (ADR-0005, approved). These conventions bind those tools whatever their language, so that their results are evidence a run report can cite.
 
 **PS-EXE-011** [static] A Pat Stack tool MUST emit its result as JSON, MUST exit with `0` (no violations), `1` (violations) or `2` (usage or internal error), and MUST take the evaluation date as an input.
 
@@ -260,7 +260,7 @@ An organization baseline item `org/acme-eng:REVIEW.md#SEC-010` says `SHOULD: Pul
 |---|---|---|
 | [ADR-0003](../docs/adr/0003-specification-only-foundation.md) | Specification-only foundation | Approved |
 | [ADR-0004](../docs/adr/0004-repository-layout.md) | Repository layout | Proposed |
-| [ADR-0005](../docs/adr/0005-tooling-language.md) | Tooling language | Proposed |
+| [ADR-0005](../docs/adr/0005-tooling-language.md) | Tooling language | Approved |
 | [ADR-0007](../docs/adr/0007-decision-record-placement.md) | Decision record placement | Proposed |
 | [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Proposed |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed |
