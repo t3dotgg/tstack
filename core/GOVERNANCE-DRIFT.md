@@ -132,7 +132,8 @@ A migration proposal is the deterministic transformation of a document from its 
 |---|---|
 | Repository primary contract | Handled as an invalid primary contract: bootstrap repair, with the migration diff as part of the proposal (PS-KNR-019, [BOOTSTRAP-PROTOCOL](BOOTSTRAP-PROTOCOL.md) section 7). |
 | Other contract at `repository` or `user` scope | Excluded from the run (PS-KNR-019). In an interactive run, the migration diff is offered in the `validate` to `persist` re-entry as a repair diff (PS-DEC-012), with one `approval` question per file; otherwise it is recorded in `proposals[]`. |
-| Team or organization baseline | Excluded from the run; the migration diff is recorded in `proposals[]` with that scope for the standards owner. |
+| Team baseline | Excluded from the run; the migration diff is recorded in `proposals[]` with scope `team` for the standards owner. |
+| Organization baseline | Excluded, and the run is `blocked` (PS-KNR-053); `validate` still records the migration diff in `proposals[]` with scope `organization` for the standards owner. |
 | Skill manifest or reference standard | The skill maintainers' change, outside any run. An incompatible manifest blocks the run (`version-incompatible`, PS-DRF-006); an incompatible reference standard is excluded. No run proposes changes to a skill package. |
 
 A migration never changes the meaning of an approved record. Where a format change cannot be expressed without changing meaning, the migration proposes a superseding record rather than an edit (PS-DEC-004), and the approval question shows both.

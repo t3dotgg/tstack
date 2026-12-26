@@ -47,7 +47,7 @@ It cites, and never restates:
 
 ## Conventions
 
-Keywords, requirement IDs, verification tags, proposed markers and data conventions follow [core/README.md](README.md#conventions). Core 0.1 is a draft: apart from what ADR-0006 decides about document representation and ADR-0008 about the skill manifest, every requirement below is a proposal, and its `(proposed: ...)` marker names the proposed ADRs whose decision would change it.
+Keywords, requirement IDs, verification tags, proposed markers and data conventions follow [core/README.md](README.md#conventions). Core 0.1 is a draft: apart from what ADR-0006 decides about document representation, ADR-0008 about the skill manifest and ADR-0025 about invalid organization baselines, every requirement below is a proposal, and its `(proposed: ...)` marker names the proposed ADRs whose decision would change it.
 
 ## 1. The run context
 
@@ -126,7 +126,7 @@ The repository root is the version-control top-level directory of the working tr
 ### 3.2 Installed profiles
 
 1. A profile directory is an immediate subdirectory of `<user root>/profiles/organization/` or of `<user root>/profiles/team/`. Its name is the profile id, and its path token root is `org/<profile-id>` or `team/<profile-id>`. The parent directory the operator placed it in, never its content, designates its level (PS-AUT-002).
-2. A subdirectory whose name is not a `kebab-id` is not a profile. None of its files is loaded, and an `invalid-source` finding coded `schema-invalid` names it in its evidence with a `user:` path token.
+2. A subdirectory whose name is not a `kebab-id` is not a profile. None of its files is loaded, and an `invalid-source` finding coded `schema-invalid` names it in its evidence with a `user:` path token. Under `profiles/organization/`, it also blocks the run (PS-KNR-053). A subdirectory whose name starts with `.`, such as `.git`, is skipped without a finding.
 3. In a team profile directory, discovery reads `<CONTRACT>.md` for each declared contract type and nothing else.
 4. In an organization profile directory, discovery reads every file whose name matches `^[A-Z][A-Z0-9]*(-[A-Z0-9]+)*\.md$` and whose lower-cased stem is not a reserved contract type (PS-CNT-010). Files such as `README.md`, `LICENSE.md` or `CHANGELOG.md`, files of any other name, and subdirectories are not consulted.
 5. Every installed profile applies to every run on the machine (ADR-0024, recommended option).
@@ -143,7 +143,7 @@ The repository root is the version-control top-level directory of the working tr
 
 ### 3.4 Stopping early
 
-When step 1 ends with `discover` `failed` (PS-KNR-013) or `blocked` (PS-KNR-014), discovery reads no knowledge source, and the later stages follow PS-SKL-007. When the manifest's core version is incompatible with the core in force, `discover` is `blocked` with a `drift` finding coded `version-incompatible` (PS-PKG-008, PS-DRF-006). When the manifest itself is invalid, PS-KNR-051 applies.
+When step 1 ends with `discover` `failed` (PS-KNR-013) or `blocked` (PS-KNR-014), discovery reads no knowledge source, and the later stages follow PS-SKL-007. When the manifest's core version is incompatible with the core in force, `discover` is `blocked` with a `drift` finding coded `version-incompatible` (PS-PKG-008, PS-DRF-006). When the manifest itself is invalid, PS-KNR-051 applies. When step 4 finds an unusable organization baseline, `discover` is `blocked` at the end of that step, so that every such baseline is reported at once, and steps 5 to 7 are not performed (PS-KNR-053).
 
 ## 4. Context containment
 
@@ -255,7 +255,7 @@ This table is owned here. Every `invalid-source` finding has severity `warning` 
 | `duplicate-id` | Two items in the document share an item id (step 8a). | `warning` |
 | `duplicate-topic` | More than one record for a topic is `approved` and unexpired (step 8b). | `warning` |
 | `unresolved-reference` | A supersession reference does not resolve within the document, or a settled supersession is not reciprocal (step 8c). | `warning` |
-| `version-incompatible` | The document's core version is incompatible with the core in force (step 4); a primary contract goes to bootstrap repair, any other document is excluded (PS-KNR-019). | `warning` |
+| `version-incompatible` | The document's core version is incompatible with the core in force (step 4); a primary contract goes to bootstrap repair, any other document is excluded (PS-KNR-019), and an organization baseline also blocks the run (PS-KNR-053). | `warning` |
 
 ### 7.3 Exclusion
 
@@ -267,7 +267,15 @@ An excluded document provides nothing: it supplies no effective item, it does no
 
 **PS-KNR-019** [trace] A document incompatible with the core in force (PS-PKG-008) MUST be reported as `invalid-source/version-incompatible`; a repository primary contract in that state is handled as an invalid primary contract (bootstrap repair with a migration proposal, PS-DRF-010); any other such document is excluded. (proposed: ADR-0015, ADR-0016)
 
-### 7.5 The skill manifest
+### 7.5 Organization baselines
+
+An organization's `must` items yield only to a valid exception (PS-AUT-005). A run that excluded an unreadable organization baseline and carried on would waive all of its mandates at once, with nobody approving it, so the run stops instead (ADR-0025, approved).
+
+**PS-KNR-053** [trace] When an installed organization baseline fails any step of the validation order, or a subdirectory of `<user root>/profiles/organization/` that is not hidden has a name that is not a `kebab-id`, `discover` MUST be `blocked` with exactly one `authority` finding coded `organization-baseline-invalid`, whose evidence names every such baseline and subdirectory with the code of its `invalid-source` finding. (proposed: ADR-0013, ADR-0024)
+
+This holds for every contract type, declared or not, in interactive and non-interactive runs alike, and no question offers to continue. The operator repairs, updates or removes the profile and starts a new run. An invalid team baseline or reference standard carries no mandate; it is excluded under PS-KNR-004 and the run continues.
+
+### 7.6 The skill manifest
 
 The manifest is validated by steps 2 to 5. An incompatible manifest (step 4) is not an `invalid-source` finding: `discover` is `blocked` with a `drift` finding coded `version-incompatible` (PS-PKG-008, PS-DRF-006). Any other failure leaves the run without the declarations every later step depends on.
 
@@ -410,6 +418,7 @@ Discovery and resolution produce the following. Field structure is owned by [RUN
 | Displaced effective items | `overridden` | Section 10 |
 | `invalid-source` findings | `findings` | Section 7 |
 | `context-in-repository` finding | `findings` | Section 4 |
+| `organization-baseline-invalid` finding | `findings` | Section 7.5 |
 | Status of the `discover` entry | `stages` | PS-SKL-002, PS-SKL-012 |
 | Discovery facts for mode selection: the repository primary contract's state (absent, `proposed`, `approved`, invalid or incompatible) and whether a profile provides a baseline of its type | `sources` entry of the repository primary contract; `mode` is selected by PS-SKL-003 | Sections 5, 7 and 8 |
 
@@ -432,7 +441,7 @@ Resolution is a function, not a conversation with the model. Its inputs are the 
 | PS-KNR-001 | trace | Discovery consults exactly the discovery-order locations, in order. | SCN-026, SCN-033 |
 | PS-KNR-002 | static | Only a file with a valid schema tag is a Pat Stack document. | CHK-020 |
 | PS-KNR-003 | trace | Every consulted source appears in `sources` with path token, trust and validity. | CHK-050 |
-| PS-KNR-004 | trace | Invalid sources are excluded entirely and reported with the code of the first failing step. | CHK-050, SCN-012, SCN-018 |
+| PS-KNR-004 | trace | Invalid sources are excluded entirely and reported with the code of the first failing step. | CHK-050, SCN-012, SCN-018, SCN-044 |
 | PS-KNR-005 | trace | Definition of an effective item. | SCN-015 |
 | PS-KNR-006 | trace | One selection per topic by AUT precedence and conflicts; never `observation`; displaced items in `overridden`. | SCN-004, SCN-005 |
 | PS-KNR-007 | trace | Resolution is a pure function of its inputs. | SCN-039 |
@@ -451,6 +460,7 @@ Resolution is a function, not a conversation with the model. Its inputs are the 
 | PS-KNR-050 | trace | Deterministic ordering of equal-authority candidates. | SCN-039 |
 | PS-KNR-051 | trace | An absent or invalid manifest makes `discover` `failed`. | SCN-024 |
 | PS-KNR-052 | trace | What `sources` lists, including two entries for a provisional document and untrusted entries for observations. | SCN-013, SCN-026, SCN-028 |
+| PS-KNR-053 | trace | An invalid organization baseline blocks the run at `discover`. | SCN-044 |
 
 ## Examples
 
@@ -521,9 +531,9 @@ repo:REVIEW.md: section text changed: Applicability
 | `repo:REVIEW.md` written for another tool, no front matter | 1 | `invalid-source/syntax-invalid` | Invalid primary contract: a bootstrap mode, the file is input to a diff (PS-BST-003). |
 | `repo:REVIEW.md` whose front matter adds `authority: mandatory` | 5 | `invalid-source/schema-invalid` | Excluded; its items count as observation (PS-AUT-002). |
 | `user:TECH-STACK.md` tagged `contract/0.2` under core 0.1 | 4 | `invalid-source/version-incompatible` | Excluded; the run continues (PS-KNR-019). |
-| `org/acme-eng:REVIEW.md` with two items numbered `SEC-004` | 8a | `invalid-source/duplicate-id` | Excluded; none of its mandates apply in this run. |
+| `org/acme-eng:REVIEW.md` with two items numbered `SEC-004` | 8a | `invalid-source/duplicate-id`, and `authority/organization-baseline-invalid` | Excluded, and `discover` is `blocked`: the run cannot tell what the organization mandates (PS-KNR-053). |
 
-The last row shows why profile maintainers benefit from running the static document checks (CHK-019 to CHK-034) before publishing a baseline: an excluded organization baseline contributes nothing, its mandates included.
+The last row shows why profile maintainers benefit from running the static document checks (CHK-019 to CHK-034) before publishing a baseline: one invalid organization baseline stops every run on each machine that installs it.
 
 ## Related ADRs
 
@@ -543,3 +553,4 @@ The last row shows why profile maintainers benefit from running the static docum
 | [ADR-0021](../docs/adr/0021-shared-vendor-filenames.md) | Shared vendor filenames | Proposed |
 | [ADR-0023](../docs/adr/0023-run-report-as-evidence.md) | Run report as evidence | Proposed |
 | [ADR-0024](../docs/adr/0024-profile-applicability.md) | Profile applicability | Proposed |
+| [ADR-0025](../docs/adr/0025-invalid-organization-baselines.md) | Invalid organization baselines | Approved |

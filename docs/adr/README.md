@@ -2,7 +2,7 @@
 
 This directory records the decisions that shape Pat Stack, and the proposals still waiting for one. Each ADR is a Markdown file whose front matter is a decision record in the format of [`core/DECISION-RECORDS.md`](../../core/DECISION-RECORDS.md), so the framework's own decisions use the same structure it asks skills to use. Each ADR also follows the interaction protocol ([`core/INTERACTION-PROTOCOL.md`](../../core/INTERACTION-PROTOCOL.md)): it searches existing answers first, presents at least two viable options, recommends one with a rationale, and leaves room for an option the maintainer describes.
 
-Only ADR-0001 to ADR-0006 and ADR-0008 are decisions. Every other ADR is a proposal, and core 0.1 as a whole is still a draft: of its normative text, only what ADR-0006 decides about document representation and ADR-0008 about the skill manifest has been decided. A requirement that depends in any part on a proposed ADR ends with a proposed marker naming those ADRs ([`core/README.md`](../../core/README.md), PS-GEN-003); the marker shows which decision would change the requirement, not whether the requirement is a proposal. The core stays at version `0.x` while any ADR it depends on is proposed.
+Only ADR-0001 to ADR-0006, ADR-0008 and ADR-0025 are decisions. Every other ADR is a proposal, and core 0.1 as a whole is still a draft: of its normative text, only what ADR-0006 decides about document representation, ADR-0008 about the skill manifest and ADR-0025 about invalid organization baselines has been decided. A requirement that depends in any part on a proposed ADR ends with a proposed marker naming those ADRs ([`core/README.md`](../../core/README.md), PS-GEN-003); the marker shows which decision would change the requirement, not whether the requirement is a proposal. The core stays at version `0.x` while any ADR it depends on is proposed.
 
 To start a new ADR, copy [the template](0000-template.md).
 
@@ -34,6 +34,7 @@ To start a new ADR, copy [the template](0000-template.md).
 | [ADR-0022](0022-question-rendering-and-limits.md) | Question rendering and limits | Proposed | `patstack.question-rendering-and-limits` | 2026-12-03 |
 | [ADR-0023](0023-run-report-as-evidence.md) | Run report as evidence | Proposed | `patstack.run-report-as-evidence` | 2026-12-03 |
 | [ADR-0024](0024-profile-applicability.md) | Profile applicability | Proposed | `patstack.profile-applicability` | 2026-12-03 |
+| [ADR-0025](0025-invalid-organization-baselines.md) | Invalid organization baselines | Approved | `patstack.invalid-organization-baselines` | 2026-12-25 |
 
 The date is the date of the current status: the proposal date for a proposed ADR, the approval date for an approved one.
 

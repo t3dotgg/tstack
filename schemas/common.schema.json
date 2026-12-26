@@ -153,7 +153,7 @@
       "description": "Code of an authority finding.",
       "$comment": "Owner: core/AUTHORITY.md; severities enforced in run-report.schema.json (PS-RPT-007).",
       "type": "string",
-      "enum": ["untrusted-instruction", "exception-invalid", "provisional-unconfirmed", "no-trusted-revision", "effects-exceeded", "context-in-repository"]
+      "enum": ["untrusted-instruction", "exception-invalid", "provisional-unconfirmed", "no-trusted-revision", "effects-exceeded", "context-in-repository", "organization-baseline-invalid"]
     },
     "invalid-source-code": {
       "description": "Code of an invalid-source finding.",

@@ -844,12 +844,12 @@
           "then": { "properties": { "severity": { "const": "warning" } } }
         },
         {
-          "$comment": "Invariant I13: these authority codes are blocking. PS-AUT-007, PS-EXE-006, PS-KNR-014.",
+          "$comment": "Invariant I13: these authority codes are blocking. PS-AUT-007, PS-EXE-006, PS-KNR-014, PS-KNR-053.",
           "if": {
             "required": ["kind", "code"],
             "properties": {
               "kind": { "const": "authority" },
-              "code": { "enum": ["no-trusted-revision", "effects-exceeded", "context-in-repository"] }
+              "code": { "enum": ["no-trusted-revision", "effects-exceeded", "context-in-repository", "organization-baseline-invalid"] }
             }
           },
           "then": { "properties": { "severity": { "const": "blocking" } } }

@@ -109,7 +109,7 @@ None yet. This section is completed by the maintainer when the ADR is decided.
 Requirements whose proposed marker names this ADR:
 
 - PS-CNT-008, PS-CNT-050
-- PS-KNR-001, PS-KNR-010, PS-KNR-012, PS-KNR-016
+- PS-KNR-001, PS-KNR-010, PS-KNR-012, PS-KNR-016, PS-KNR-053
 - PS-AUT-002, PS-AUT-006, PS-AUT-008, PS-AUT-010, PS-AUT-050
 - PS-INT-051
 - PS-BST-007
