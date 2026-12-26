@@ -27,6 +27,13 @@ Some skills call others. Install the ones they need too:
 - `takeover` uses `modernize`, `file-pr`, `babysit-pr`, and `leaving-pr-comments`.
 - `file-pr`, `babysit-pr`, `modernize`, and `catch-up` use `leaving-pr-comments`.
 
+## Prompts
+
+Standalone copy-paste prompts for long autonomous runs, history audits, evals,
+triage, and cleanup live in [`prompts/`](prompts/README.md). They are adapted
+from [If you have a Claude sub, watch this](https://www.youtube.com/watch?v=vndWIXZtD1A)
+and meant to be edited to fit your own repo, models, and compute setup.
+
 ## Install
 
 ```bash
