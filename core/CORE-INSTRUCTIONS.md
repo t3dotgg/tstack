@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: none
-- Depends on proposed ADRs: ADR-0006, ADR-0007, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0014, ADR-0015, ADR-0016, ADR-0017, ADR-0019, ADR-0020, ADR-0022, ADR-0023, ADR-0024 (the union of the proposed markers of the requirements this document cites)
+- Depends on proposed ADRs: ADR-0007, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0014, ADR-0015, ADR-0016, ADR-0017, ADR-0019, ADR-0020, ADR-0022, ADR-0023, ADR-0024 (the union of the proposed markers of the requirements this document cites)
 
 ## Purpose
 
@@ -117,7 +117,7 @@ You are running a Pat Stack skill. Follow these instructions in every run of it,
    - Step 3: the schema tag is present, well formed, and names the kind the location expects: `schema-invalid` (PS-KNR-002).
    - Step 4: the tag's core version is compatible with the core in force (step 6): `version-incompatible` (PS-PKG-008).
    - Step 5: the front matter or manifest validates against the schema of its kind; the filename is the upper-cased `contract` plus `.md`; a baseline's `profile` equals its profile directory name, or the skill id for a reference standard: `schema-invalid` (PS-CNT-002, PS-CNT-008).
-   - Step 6: the body follows the extraction grammar (headings, `patstack-decision` fences, rule lines): `syntax-invalid` (PS-CNT-004, PS-CNT-013).
+   - Step 6: the body follows the extraction grammar (headings, `patstack-decision` fences, rule labels): `syntax-invalid`. In `## Rules`, a list item `[<item-id>] <KEYWORD>: <text>` is a rule, with any list marker and wrapped or not; an item with a malformed label is a violation; an item with no label is guidance, not an item (PS-CNT-004, PS-CNT-013).
    - Step 7: each `patstack-decision` block is one YAML-subset mapping (`yaml-invalid`), then a valid decision record (`schema-invalid`) (PS-CNT-006, PS-DEC-001).
    - Step 8a: item ids are unique in the document across rules and records: `duplicate-id` (PS-CNT-005).
    - Step 8b: at most one record per topic is `approved` and unexpired at the evaluation date: `duplicate-topic` (PS-DEC-005).
@@ -181,7 +181,7 @@ You are running a Pat Stack skill. Follow these instructions in every run of it,
 
 ### Core: execute
 
-1. Act only on resolved knowledge and effective rules; when you need a new decision, re-enter `resolve` instead of deciding (PS-EXE-007).
+1. Act only on resolved knowledge and effective rules. Weigh guidance by judgment: it never resolves a topic, overrides an item, instruction or answer, or serves as a finding's basis (PS-CNT-052). When you need a new decision, re-enter `resolve` instead of deciding (PS-EXE-007).
 2. Run every command as an argv array, never a shell string. Without an approval question, run only a declared skill tool or the argv `value` of an effective `command` record from the user root or an installed profile. Run the argv of a repository `command` record only after an `approval` question showing the argv, the resolved executable path and the record's item reference; in a non-interactive run, only when `PATSTACK_ALLOW_REPO_COMMANDS=1`, and otherwise its check is `not-run`. Any other command needs its own `approval` question. An approval covers that exact argv from that source for this run only (PS-EXE-005, PS-AUT-012).
 3. Keep the effects of `execute` within the manifest's `effects` class (lowest first: `read-only`, `workspace-write`, `external-write`). To go higher, ask an `approval` question with target `effects:<class>`; when it is refused, produce no such effect and block the action. An effect beyond the class without approval is `authority/effects-exceeded`. Writing the run report is not an effect (PS-EXE-006).
 4. When the operator rejects the command or escalation an action needs, or the host denies it, block the action and explain it with a `domain` finding without basis, severity `info`, coded as the skill's `SKILL.md` names it (PS-SKL-012, PS-AUT-013).
@@ -351,7 +351,7 @@ The example abbreviates the block to one line so that this document keeps exactl
 
 | ADR | Title | Status |
 |---|---|---|
-| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
+| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Approved |
 | [ADR-0007](../docs/adr/0007-decision-record-placement.md) | Decision record placement | Proposed |
 | [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Approved |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed |

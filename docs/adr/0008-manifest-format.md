@@ -106,7 +106,7 @@ Option A. A self-identifying filename makes discovery a filename match, the YAML
 
 Decided by Patrick Chouinard on 2026-12-25, as recommended: option A (`patstack-yaml`), in all three of its parts:
 
-- **File and serialization:** `patstack.yaml` at the package root, in the Pat Stack YAML subset. The subset itself is defined by [ADR-0006](0006-contract-representation.md), which is still proposed.
+- **File and serialization:** `patstack.yaml` at the package root, in the Pat Stack YAML subset. The subset itself is defined by [ADR-0006](0006-contract-representation.md).
 - **Topics:** the manifest declares, in `topics[]`, every topic the skill may ask or resolve.
 - **Fixed stages:** `lifecycle.resolve` and `lifecycle.persist` accept only `core`.
 

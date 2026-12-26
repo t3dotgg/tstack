@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: PS-DRF
-- Depends on proposed ADRs: ADR-0006, ADR-0010, ADR-0012, ADR-0013, ADR-0015, ADR-0016
+- Depends on proposed ADRs: ADR-0010, ADR-0012, ADR-0013, ADR-0015, ADR-0016
 
 ## Purpose
 
@@ -40,7 +40,7 @@ Severity is fixed per code. The run-report schema enforces it (PS-RPT-007), and 
 | `version-incompatible` | yes | `discover` | The skill manifest's core version is incompatible with the core in force (PS-PKG-008). Documents are never drift: see `invalid-source/version-incompatible`. | `blocking` | no |
 | `practice-divergence` | no (`judged`) unless the skill ships a deterministic probe | `validate` | Observed behaviour contradicts an effective item. | by PS-EXE-009: `blocking` when the basis is binding with force `must`, otherwise `warning` | no |
 
-**PS-DRF-002** [trace] The agent MUST detect each mechanical drift code by its rule in the drift table and report it with the table's severity. (proposed: ADR-0006, ADR-0013, ADR-0015)
+**PS-DRF-002** [trace] The agent MUST detect each mechanical drift code by its rule in the drift table and report it with the table's severity. (proposed: ADR-0013, ADR-0015)
 
 The rules are applied with these precisions, which add no new condition:
 
@@ -81,7 +81,7 @@ In a non-interactive run, drift is reported as findings and nothing is asked or 
 
 ## 5. Acknowledgement
 
-**PS-DRF-004** [trace] An answer `keep` or `adopt` MUST make the change the response table gives for its drift code (updating `baselines[]`, and superseding or revoking records where needed) through `persist`, so that the same drift is not reported again; an answer `defer` MUST change nothing. (proposed: ADR-0006)
+**PS-DRF-004** [trace] An answer `keep` or `adopt` MUST make the change the response table gives for its drift code (updating `baselines[]`, and superseding or revoking records where needed) through `persist`, so that the same drift is not reported again; an answer `defer` MUST change nothing.
 
 The response table states exactly what each answer writes; S is the source and V its installed version, as in the drift table. Writes use the write actions `update-front-matter` (for `baselines[]`), `supersede-item` (a new record that `supersedes` the old one, which becomes `superseded`) and `update-item` (a status change the status graph allows, PS-DEC-003). New records take the next item id (PS-CNT-005), `origin: asked` (they exist because the operator answered), and the approver and date fields [DECISION-RECORDS](DECISION-RECORDS.md) defines.
 
@@ -200,7 +200,7 @@ A run on `2026-12-03`:
 |---|---|---|
 | [ADR-0004](../docs/adr/0004-repository-layout.md) | Repository layout | Approved |
 | [ADR-0005](../docs/adr/0005-tooling-language.md) | Tooling language | Approved |
-| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
+| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Approved |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | Proposed |
 | [ADR-0012](../docs/adr/0012-exceptions.md) | Exceptions | Proposed |
 | [ADR-0013](../docs/adr/0013-profile-distribution.md) | Profile distribution | Proposed |

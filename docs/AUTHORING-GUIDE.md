@@ -3,14 +3,14 @@
 - Status: Draft
 - Normative: no
 - Core version: 0.1
-- Depends on proposed ADRs: ADR-0006, ADR-0007, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0014, ADR-0015, ADR-0017, ADR-0018, ADR-0019, ADR-0022, ADR-0023
+- Depends on proposed ADRs: ADR-0007, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0014, ADR-0015, ADR-0017, ADR-0018, ADR-0019, ADR-0022, ADR-0023
 
 This guide takes you from an empty directory to a skill package that you can show, by inspection, satisfies the skill package checks CHK-001 to CHK-016 of [CONFORMANCE](../core/CONFORMANCE.md#22-skill-package-checks). It then works through three complete examples: `code-review`, `grill-with-me` and `architecture`.
 
 Read it with three facts in mind:
 
 - **It is informative.** Every rule it mentions is owned by a core document and is cited by its requirement ID. Where this guide and a requirement disagree, the requirement governs ([core/README.md](../core/README.md#normative-and-informative-text)).
-- **It is written against a draft.** The manifest format (`patstack.yaml`, ADR-0008) is decided, but most of core 0.1 is still a proposal. The YAML subset, the question blocks and the run report all depend on proposed ADRs, listed in the status block above; a decision on any of them can change what this guide tells you to write.
+- **It is written against a draft.** The manifest format (`patstack.yaml`, ADR-0008) and the document representation (ADR-0006) are decided, but most of core 0.1 is still a proposal. The question blocks and the run report all depend on proposed ADRs, listed in the status block above; a decision on any of them can change what this guide tells you to write.
 - **Nothing checks your work yet.** This phase commits no tooling ([ADR-0003](adr/0003-specification-only-foundation.md)), so no validator or behavioural harness exists, and no skill can claim conformance to core 0.1 until both do (PS-CNF-001). What you can do today is build a package that a future validator would accept, and verify it by hand.
 
 All three examples are **illustrative, not shipped**: `code-review`, `grill-with-me` and `architecture` are the reference skills of INTENT Phase 3, after the Phase 2 shared runtime, and no file under `skills/` exists for them in core 0.1. Names, versions, paths and dates in the examples are invented.
@@ -168,9 +168,10 @@ Every topic's prefix is a declared contract type, and nothing in the package may
 
 If the skill has a primary contract, write its template at the path the manifest names ([INFORMATION-CONTRACTS section 11](../core/INFORMATION-CONTRACTS.md#11-templates-and-placeholders)). It is a complete information contract with `status: proposed`, the three required headings `## Applicability`, `## Rules` and `## Decisions` (PS-CNT-003), and whatever rules and open decisions the skill offers every project as a starting point.
 
-Follow the extraction grammar exactly ([INFORMATION-CONTRACTS section 2](../core/INFORMATION-CONTRACTS.md#2-extraction-grammar)), because a violation makes the document invalid rather than partly read:
+Follow the extraction grammar ([INFORMATION-CONTRACTS section 2](../core/INFORMATION-CONTRACTS.md#2-extraction-grammar)), because a violation makes the document invalid rather than partly read:
 
-- each rule is one line of the form `- [<item-id>] <keyword>: <text>` directly under `## Rules`, with no continuation lines and no other list forms;
+- under `## Rules`, write advice as plain bullets: they are guidance, which the agent weighs by judgment (PS-CNT-052);
+- add a label, `- [<item-id>] <KEYWORD>: <text>`, only to a rule that has to be enforced, waived, cited or tracked. A capitalized `MUST` without a label gives no force, and a malformed label makes the document invalid;
 - each decision record sits in its own top-level fenced block with the info string `patstack-decision`, never indented, quoted or fenced with tildes;
 - placeholders (`{{...}}`) are allowed because the template is `proposed`, and bootstrap fills or removes every one before anything is written as `approved`.
 

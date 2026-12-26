@@ -276,7 +276,7 @@
     },
     "steps-path": {
       "description": "A rel-path, optionally followed by #<heading-slug>; the slug algorithm is part of the extraction grammar.",
-      "$comment": "Owner: core/SKILL-PACKAGE.md (PS-PKG-004); slug rule in core/INFORMATION-CONTRACTS.md. That the anchor resolves to a heading is CHK-005. Decided: ADR-0008. Proposed: ADR-0006.",
+      "$comment": "Owner: core/SKILL-PACKAGE.md (PS-PKG-004); slug rule in core/INFORMATION-CONTRACTS.md. That the anchor resolves to a heading is CHK-005. Decided: ADR-0006, ADR-0008.",
       "type": "string",
       "pattern": "^[A-Za-z0-9._][A-Za-z0-9._/-]*(#[^#\\sA-Z]+)?$"
     },

@@ -3,7 +3,7 @@
   "$id": "urn:patstack:schema:baseline:0.1",
   "title": "Pat Stack baseline front matter",
   "description": "The front matter of a baseline: a Markdown document of rules and decision records for one contract type, carrying its own SemVer version, published in a standards profile or shipped as a reference standard.",
-  "$comment": "Owner: core/INFORMATION-CONTRACTS.md (PS-CNT-008). Proposed: ADR-0006 (representation), ADR-0013 (profiles and per-baseline versions), ADR-0015 (schema tag). There is no status field (a baseline is effective because it is installed) and no scope field (the profile directory assigns team or organization); the object is closed (PS-CNT-007, PS-GEN-009). Body rules are static checks: extraction grammar (CHK-019), headings ## Applicability and ## Rules (CHK-022), rule lines (CHK-023), unique item ids (CHK-024), embedded records (CHK-025), profile equals the directory name (CHK-032), explicit force on every record (CHK-034).",
+  "$comment": "Owner: core/INFORMATION-CONTRACTS.md (PS-CNT-008). Decided: ADR-0006 (representation). Proposed: ADR-0013 (profiles and per-baseline versions), ADR-0015 (schema tag). There is no status field (a baseline is effective because it is installed) and no scope field (the profile directory assigns team or organization); the object is closed (PS-CNT-007, PS-GEN-009). Body rules are static checks: extraction grammar (CHK-019), headings ## Applicability and ## Rules (CHK-022), rule lines (CHK-023), unique item ids (CHK-024), embedded records (CHK-025), profile equals the directory name (CHK-032), explicit force on every record (CHK-034).",
   "type": "object",
   "required": ["patstack", "contract", "profile", "version"],
   "additionalProperties": false,

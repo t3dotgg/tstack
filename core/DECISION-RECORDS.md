@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: PS-DEC
-- Depends on proposed ADRs: ADR-0006, ADR-0007, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0015, ADR-0019, ADR-0023, ADR-0024
+- Depends on proposed ADRs: ADR-0007, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0015, ADR-0019, ADR-0023, ADR-0024
 
 ## Purpose
 
@@ -240,7 +240,7 @@ Consequences of this table:
 An operator who keeps an answer at `repository` or `user` scope expects it to be recorded there, even when no information contract of the topic's type exists at that scope yet; this is common for consumed contracts, such as a first `tech-stack` decision taken during a review. `persist` then proposes creating the contract in minimal form:
 
 - front matter: `patstack: contract/<core-version>`, `contract: <contract-type>`, `status: approved`, `approved_by` and `approved_on` (section 11);
-- a title heading, then `## Applicability` with one sentence stating what the information contract governs, `## Rules` with no rule lines, and `## Decisions`;
+- a title heading, then `## Applicability` with one sentence stating what the information contract governs, an empty `## Rules`, and `## Decisions`;
 - the one record being persisted, under `## Decisions`.
 
 The approval question shows the full text of the new file (PS-INT-010), and the write is recorded with write action `create-contract`. This is creation, not bootstrap: no template is read, no baseline is reconciled into `baselines[]`, no observed practice is proposed, and the run's mode does not change. When the operator later runs a skill whose primary contract this is, the contract is present and `approved`, so that skill runs in `contract-execution` mode (PS-SKL-003). In a bootstrap mode, an answer kept at repository scope for the primary contract's type is part of the bootstrap proposal ([BOOTSTRAP-PROTOCOL](BOOTSTRAP-PROTOCOL.md) section 5), not a separate creation.
@@ -292,7 +292,7 @@ Pat Stack records its own architecture decisions in the format it asks of every 
 
 The rules an ADR satisfies are PS-GEN-012. Two adjustments follow from ADRs being separate files rather than records in one document: the ADRs under `docs/adr/` share one id space, and an ADR's `supersedes` and `superseded_by` name other ADRs of that directory. ADRs are never knowledge sources for a skill run: they do not sit at a scope root, and discovery never reads them (PS-KNR-001).
 
-Only ADR-0001 to ADR-0005 and ADR-0008 are `approved` in core 0.1. The first three are decisions the human stated, recorded with `origin: authored`, and ratified by merging the pull request that records them; ADR-0004, ADR-0005 and ADR-0008 are drafted questions the human answered, recorded with `origin: asked`. Every other ADR is `proposed` with `origin: drafted`.
+Only ADR-0001 to ADR-0006 and ADR-0008 are `approved` in core 0.1. The first three are decisions the human stated, recorded with `origin: authored`, and ratified by merging the pull request that records them; ADR-0004, ADR-0005, ADR-0006 and ADR-0008 are drafted questions the human answered, recorded with `origin: asked`. Every other ADR is `proposed` with `origin: drafted`.
 
 ## Requirements index
 
@@ -474,7 +474,7 @@ In runs of skills that declare the `tech-stack` contract type, the record resolv
 | [ADR-0001](../docs/adr/0001-licence.md) | Licence | Approved |
 | [ADR-0002](../docs/adr/0002-quarantine-tstack-prior-art.md) | Quarantine of tstack prior art | Approved |
 | [ADR-0003](../docs/adr/0003-specification-only-foundation.md) | Specification-only foundation | Approved |
-| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
+| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Approved |
 | [ADR-0007](../docs/adr/0007-decision-record-placement.md) | Decision record placement | Proposed |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | Proposed |

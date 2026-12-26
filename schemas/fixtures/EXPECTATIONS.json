@@ -450,6 +450,58 @@
     "description": "The team baseline moved from 1.4.0 to 1.5.0: an approved record whose source item is unchanged keeps its adoption version, and a revoked record keeps a reference to a removed item."
   },
   {
+    "path": "valid/contract/011-wrapped-rule.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-004",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Rules wrap over indented and unindented continuation lines."
+  },
+  {
+    "path": "valid/contract/012-mixed-list-markers.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-004",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Rules use the -, *, + and ordered list markers."
+  },
+  {
+    "path": "valid/contract/013-nested-rules.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-004",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A plain nested list belongs to the rule above it; a labelled nested item is a rule of its own."
+  },
+  {
+    "path": "valid/contract/014-guidance-only.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-004",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A Rules section holding only guidance: plain bullets, a wrapped one, a checkbox, a leading link, and a capitalized keyword without a label."
+  },
+  {
     "path": "invalid/contract/001-no-front-matter.md",
     "schema": "contract",
     "context": null,
@@ -691,51 +743,6 @@
     "description": "A decision block inside a blockquote."
   },
   {
-    "path": "invalid/contract/017-rule-continuation-line.md",
-    "schema": "contract",
-    "context": null,
-    "schema_valid": true,
-    "failed_checks": [
-      "CHK-019"
-    ],
-    "requirements": [
-      "PS-CNT-004",
-      "PS-CNT-013"
-    ],
-    "evaluation_date": "2026-12-03",
-    "description": "A rule continues on a second line."
-  },
-  {
-    "path": "invalid/contract/018-star-bullet-rule.md",
-    "schema": "contract",
-    "context": null,
-    "schema_valid": true,
-    "failed_checks": [
-      "CHK-019"
-    ],
-    "requirements": [
-      "PS-CNT-004",
-      "PS-CNT-013"
-    ],
-    "evaluation_date": "2026-12-03",
-    "description": "A rule uses the * list marker."
-  },
-  {
-    "path": "invalid/contract/019-nested-rule-list.md",
-    "schema": "contract",
-    "context": null,
-    "schema_valid": true,
-    "failed_checks": [
-      "CHK-019"
-    ],
-    "requirements": [
-      "PS-CNT-004",
-      "PS-CNT-013"
-    ],
-    "evaluation_date": "2026-12-03",
-    "description": "A rule nested under another rule."
-  },
-  {
     "path": "invalid/contract/020-scope-heading.md",
     "schema": "contract",
     "context": null,
@@ -799,6 +806,34 @@
     ],
     "evaluation_date": "2026-12-03",
     "description": "An approved record supersedes a record that does not name it in superseded_by."
+  },
+  {
+    "path": "invalid/contract/024-label-without-id.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-023"
+    ],
+    "requirements": [
+      "PS-CNT-004"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A list item has a keyword and a colon but no item id."
+  },
+  {
+    "path": "invalid/contract/025-misspelled-keyword.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-023"
+    ],
+    "requirements": [
+      "PS-CNT-004"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A label misspells its keyword; it is an error, never read as guidance."
   },
   {
     "path": "valid/baseline/001-organization-review.md",

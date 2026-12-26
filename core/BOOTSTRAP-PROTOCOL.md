@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: PS-BST
-- Depends on proposed ADRs: ADR-0006, ADR-0010, ADR-0013, ADR-0016, ADR-0019, ADR-0023
+- Depends on proposed ADRs: ADR-0010, ADR-0013, ADR-0016, ADR-0019, ADR-0023
 
 ## Purpose
 
@@ -75,7 +75,7 @@ When the skill ships no reference standard for its primary type, step 2 uses the
 
 **PS-BST-002** [trace] Bootstrap MUST start from the template that the manifest names for the primary contract, MUST produce a proposed primary contract, and MUST NOT write anything.
 
-**PS-BST-008** [trace] In `raw-bootstrap`, the reference standard MUST supply recommendations only, and the proposal MUST list it in `baselines[]` as `skill/<skill-id>` with the reference standard's own version. (proposed: ADR-0006)
+**PS-BST-008** [trace] In `raw-bootstrap`, the reference standard MUST supply recommendations only, and the proposal MUST list it in `baselines[]` as `skill/<skill-id>` with the reference standard's own version.
 
 ## 4. Policy bootstrap steps
 
@@ -87,7 +87,7 @@ Policy bootstrap follows the same five steps, with the installed baselines in th
 
 Non-mandatory baseline records can settle open decisions of the template, carrying `derived_from` so that a later change of the source item is detected (section 5.2).
 
-**PS-BST-007** [static] In `policy-bootstrap`, the proposal MUST list every effective baseline of its contract type in `baselines[]` by source and version, and MUST NOT copy any `must` item of an organization profile. (proposed: ADR-0006, ADR-0013)
+**PS-BST-007** [static] In `policy-bootstrap`, the proposal MUST list every effective baseline of its contract type in `baselines[]` by source and version, and MUST NOT copy any `must` item of an organization profile. (proposed: ADR-0013)
 
 ## 5. The proposal
 
@@ -135,7 +135,7 @@ Each open decision of the template is settled, asked or left open, according to 
 
 The approval question shows the file exactly as it will be written (PS-INT-010), so it shows the front matter already approved: `status: approved` with its approval fields, whose values PS-SKL-011 (approver) and PS-DEC-050 (date) fix. Records the proposal settles or the operator answered carry the same approval fields. Records that an existing contract already holds as `approved` keep their own approval fields unchanged (PS-DEC-004).
 
-**PS-BST-051** [trace] When the agent writes an approved bootstrap proposal, the contract MUST carry `status: approved` and every record the proposal newly makes `approved` MUST carry `status: approved`, each with the approval fields of PS-SKL-011 and PS-DEC-050, exactly as the approval question showed them. (proposed: ADR-0006)
+**PS-BST-051** [trace] When the agent writes an approved bootstrap proposal, the contract MUST carry `status: approved` and every record the proposal newly makes `approved` MUST carry `status: approved`, each with the approval fields of PS-SKL-011 and PS-DEC-050, exactly as the approval question showed them.
 
 ## 6. Observed practices
 
@@ -269,7 +269,7 @@ A skill that declares no primary contract never bootstraps: its runs are in `con
 
 | ADR | Title | Status |
 |---|---|---|
-| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
+| [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Approved |
 | [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Approved |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | Proposed |
