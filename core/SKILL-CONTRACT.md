@@ -190,7 +190,7 @@ A bootstrap proposal is built in `bootstrap` without asking anything; its open d
 
 Examples of where a stage ends `blocked` or `failed`, each owned by the requirement cited:
 
-- `discover` is `failed` when a run-context variable is invalid (PS-KNR-013), and `blocked` when the user root, a profile directory or the run report path lies inside the repository (PS-KNR-014), when the skill manifest is incompatible with the core in force (PS-DRF-006, PS-PKG-008), when an installed organization baseline is invalid or misnamed (PS-KNR-053), or when a non-interactive run finds a remote but no trusted revision (PS-AUT-007).
+- `discover` is `failed` when a run-context variable is invalid (PS-KNR-013), and `blocked` when the user root, a profile directory or the run report path lies inside the repository (PS-KNR-014), when the skill manifest is incompatible with the core in force (PS-DRF-006, PS-PKG-008), when an installed organization baseline is invalid, misnamed or misplaced (PS-KNR-053), or when a non-interactive run finds a remote but no trusted revision (PS-AUT-007).
 - A governed action is blocked by an unresolved binding conflict (PS-AUT-004, PS-AUT-005), by an undecided topic in a non-interactive run (PS-INT-011), or by a refused effects escalation (PS-EXE-006). Whether its stage entry is then `completed` or `blocked` follows PS-SKL-012: `completed` while any other requested action proceeds, `blocked` when none does.
 - A stage is `failed` when a tool or a write errors (PS-SKL-012).
 
