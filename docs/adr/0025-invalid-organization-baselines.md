@@ -99,7 +99,8 @@ Decided by Patrick Chouinard on 2026-12-25, as recommended: option A (`block-run
 - Every validation failure counts, an incompatible core version included, for a baseline of any contract type, because an organization's `must` items apply whether or not the skill declares the type (PS-KNR-016). A subdirectory of `profiles/organization/` whose name is not a valid profile id also blocks, because its baselines would otherwise be ignored. Hidden subdirectories, such as `.git`, are not profiles and are skipped.
 - Team baselines and reference standards carry no mandates, so an invalid one is still excluded with a `warning`.
 - The operator restores runs by repairing, updating or removing the profile. Removing it is the operator's right under the threat model, and an explicit act.
-- Not covered: a file whose name does not match the baseline pattern, such as `review.md`, is still not consulted, so a misnamed baseline goes unnoticed.
+- When this ADR was approved, a file whose name does not match the baseline pattern, such as `review.md`, was not consulted, so a misnamed baseline went unnoticed. At the maintainer's request on 2026-12-25, a follow-up change extended PS-KNR-053 to it. The decision itself is unchanged: the filename is part of the format (PS-CNT-050), so a misnamed baseline is an invalid one. PS-KNR-053 now also carries the proposed marker of ADR-0009, which decides that filename.
+- Not covered: a baseline in the wrong place (a subdirectory of a profile, or directly in `profiles/organization/`) or without a Markdown extension is not consulted and not reported.
 
 ## Dependent requirements
 

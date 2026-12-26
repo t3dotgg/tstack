@@ -128,8 +128,10 @@ The repository root is the version-control top-level directory of the working tr
 1. A profile directory is an immediate subdirectory of `<user root>/profiles/organization/` or of `<user root>/profiles/team/`. Its name is the profile id, and its path token root is `org/<profile-id>` or `team/<profile-id>`. The parent directory the operator placed it in, never its content, designates its level (PS-AUT-002).
 2. A subdirectory whose name is not a `kebab-id` is not a profile. None of its files is loaded, and an `invalid-source` finding coded `schema-invalid` names it in its evidence with a `user:` path token. Under `profiles/organization/`, it also blocks the run (PS-KNR-053). A subdirectory whose name starts with `.`, such as `.git`, is skipped without a finding.
 3. In a team profile directory, discovery reads `<CONTRACT>.md` for each declared contract type and nothing else.
-4. In an organization profile directory, discovery reads every file whose name matches `^[A-Z][A-Z0-9]*(-[A-Z0-9]+)*\.md$` and whose lower-cased stem is not a reserved contract type (PS-CNT-010). Files such as `README.md`, `LICENSE.md` or `CHANGELOG.md`, files of any other name, and subdirectories are not consulted.
-5. Every installed profile applies to every run on the machine (ADR-0024, recommended option).
+4. In an organization profile directory, discovery reads every file whose name matches `^[A-Z][A-Z0-9]*(-[A-Z0-9]+)*\.md$` and whose lower-cased stem is not a reserved contract type (PS-CNT-010). Files with a reserved stem, such as `README.md`, `LICENSE.md` or `CHANGELOG.md`, are not consulted.
+5. Any other Markdown file directly in an organization profile directory is misnamed: a file whose name ends in `.md` or `.markdown`, in any letter case, does not start with `.`, does not match the pattern of rule 4, and whose lower-cased stem is not reserved. Examples are `review.md`, `TECH_STACK.md`, `REVIEW.MD` and `REVIEW copy.md`. Its name alone decides; the file is not read and not listed in `sources`. An `invalid-source` finding coded `schema-invalid` names it in its evidence with an `org/<profile-id>:` path token, and it blocks the run (PS-KNR-053). Files with any other extension or none, hidden files and subdirectories are not consulted and not reported.
+6. When a finding names a file or subdirectory whose name holds a character the path token format does not allow, such as a space, that character is written as `_`.
+7. Every installed profile applies to every run on the machine (ADR-0024, recommended option).
 
 **PS-KNR-010** [trace] Profiles MUST load only from the user root; no repository content can cause a profile to load. (proposed: ADR-0009, ADR-0013)
 
@@ -249,7 +251,7 @@ This table is owned here. Every `invalid-source` finding has severity `warning` 
 
 | Code | Meaning | Severity |
 |---|---|---|
-| `schema-invalid` | The schema tag is absent, malformed or of the wrong kind for its location, or the document, a record or the manifest fails its schema or a structural rule of its format (steps 3, 5, 7 and 8d). | `warning` |
+| `schema-invalid` | The schema tag is absent, malformed or of the wrong kind for its location, or the document, a record or the manifest fails its schema or a structural rule of its format (steps 3, 5, 7 and 8d); or a profile subdirectory or a Markdown file in an organization profile is misnamed (section 3.2). | `warning` |
 | `yaml-invalid` | Front matter, a manifest or a decision block is not a mapping in the Pat Stack YAML subset (steps 2 and 7). | `warning` |
 | `syntax-invalid` | The document violates the extraction grammar: encoding, front matter delimiters, fences or rule labels (steps 1 and 6). | `warning` |
 | `duplicate-id` | Two items in the document share an item id (step 8a). | `warning` |
@@ -271,9 +273,11 @@ An excluded document provides nothing: it supplies no effective item, it does no
 
 An organization's `must` items yield only to a valid exception (PS-AUT-005). A run that excluded an unreadable organization baseline and carried on would waive all of its mandates at once, with nobody approving it, so the run stops instead (ADR-0025, approved).
 
-**PS-KNR-053** [trace] When an installed organization baseline fails any step of the validation order, or a subdirectory of `<user root>/profiles/organization/` that is not hidden has a name that is not a `kebab-id`, `discover` MUST be `blocked` with exactly one `authority` finding coded `organization-baseline-invalid`, whose evidence names every such baseline and subdirectory with the code of its `invalid-source` finding. (proposed: ADR-0013, ADR-0024)
+**PS-KNR-053** [trace] When an installed organization baseline fails any step of the validation order, an organization profile directory holds a misnamed Markdown file (section 3.2), or a subdirectory of `<user root>/profiles/organization/` that is not hidden has a name that is not a `kebab-id`, `discover` MUST be `blocked` with exactly one `authority` finding coded `organization-baseline-invalid`, whose evidence names every such baseline, file and subdirectory with the code of its `invalid-source` finding. (proposed: ADR-0009, ADR-0013, ADR-0024)
 
-This holds for every contract type, declared or not, in interactive and non-interactive runs alike, and no question offers to continue. The operator repairs, updates or removes the profile and starts a new run. An invalid team baseline or reference standard carries no mandate; it is excluded under PS-KNR-004 and the run continues.
+A misnamed file blocks because the filename is part of the format (PS-CNT-050). `review.md` may hold mandates that would otherwise go unread without anyone noticing, so the run stops until the operator renames or removes it.
+
+This holds for every contract type, declared or not, in interactive and non-interactive runs alike, and no question offers to continue. The operator repairs, renames, updates or removes the file or the profile and starts a new run. An invalid team baseline or reference standard carries no mandate; it is excluded under PS-KNR-004 and the run continues.
 
 ### 7.6 The skill manifest
 
@@ -460,7 +464,7 @@ Resolution is a function, not a conversation with the model. Its inputs are the 
 | PS-KNR-050 | trace | Deterministic ordering of equal-authority candidates. | SCN-039 |
 | PS-KNR-051 | trace | An absent or invalid manifest makes `discover` `failed`. | SCN-024 |
 | PS-KNR-052 | trace | What `sources` lists, including two entries for a provisional document and untrusted entries for observations. | SCN-013, SCN-026, SCN-028 |
-| PS-KNR-053 | trace | An invalid organization baseline blocks the run at `discover`. | SCN-044 |
+| PS-KNR-053 | trace | An invalid or misnamed organization baseline blocks the run at `discover`. | SCN-044 |
 
 ## Examples
 
@@ -532,8 +536,9 @@ repo:REVIEW.md: section text changed: Applicability
 | `repo:REVIEW.md` whose front matter adds `authority: mandatory` | 5 | `invalid-source/schema-invalid` | Excluded; its items count as observation (PS-AUT-002). |
 | `user:TECH-STACK.md` tagged `contract/0.2` under core 0.1 | 4 | `invalid-source/version-incompatible` | Excluded; the run continues (PS-KNR-019). |
 | `org/acme-eng:REVIEW.md` with two items numbered `SEC-004` | 8a | `invalid-source/duplicate-id`, and `authority/organization-baseline-invalid` | Excluded, and `discover` is `blocked`: the run cannot tell what the organization mandates (PS-KNR-053). |
+| `org/acme-eng:review.md`, whatever it contains | None; the name is checked before any read (section 3.2) | `invalid-source/schema-invalid`, and `authority/organization-baseline-invalid` | Not read, and `discover` is `blocked` until it is renamed or removed (PS-KNR-053). |
 
-The last row shows why profile maintainers benefit from running the static document checks (CHK-019 to CHK-034) before publishing a baseline: one invalid organization baseline stops every run on each machine that installs it.
+The last two rows show why profile maintainers benefit from running the static document checks (CHK-019 to CHK-034) before publishing a baseline: one invalid organization baseline stops every run on each machine that installs it.
 
 ## Related ADRs
 
