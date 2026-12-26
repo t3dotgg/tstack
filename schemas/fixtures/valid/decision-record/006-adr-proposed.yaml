@@ -1,38 +1,51 @@
 patstack: decision-record/0.1
-id: ADR-0008
+id: ADR-0015
 kind: choice
 status: proposed
 origin: drafted
-title: Manifest format
-topic: patstack.manifest-format
+title: Versioning and compatibility
+topic: patstack.versioning-and-compatibility
 statement: >-
-  A skill declares its manifest in patstack.yaml, a YAML-subset file at the
-  package root that declares the topics the skill may ask or resolve and fixes
-  the resolve and persist stages to the core procedure.
-question: In which serialization, file and shape does a skill declare its manifest?
+  The core and its schemas share one MAJOR.MINOR core version, carried in the
+  schema tag of every standalone data document; a document of core version A.B
+  is compatible with core C.D if and only if A equals C and B is at most D,
+  except that while A is 0 compatibility requires B to equal D; the core in
+  force is the version of
+  the core instruction block the skill carries; skills and baselines use
+  SemVer; and each schema's $id is urn:patstack:schema:<stem>:<core-version>.
+question: >-
+  How are core, schemas, documents and skills versioned, when is something
+  compatible, and how are schemas identified?
 options:
-  - id: patstack-yaml
-    label: patstack.yaml (YAML subset) with topics[] and resolve and persist fixed to core
+  - id: single-core-version
+    label: One MAJOR.MINOR core version in every schema tag, exact minor during 0.x, URN schema ids
     summary: >-
-      Self-identifying filename; same parser as front matter; declared topics
-      make cross-skill reuse and conflict detection mechanical.
-  - id: manifest-yaml
-    label: manifest.yaml (INTENT s.9)
+      One number to compare everywhere; no compatibility is promised across
+      0.x minors; schemas are identified by URNs that are never fetched.
+  - id: per-schema-versions
+    label: Separate versions per schema and per document kind
     summary: >-
-      Generic name; discovery must inspect content to recognize it.
-  - id: patstack-json
-    label: patstack.json
+      Each schema and document kind evolves on its own version with its own
+      compatibility rule, at the cost of a compatibility matrix.
+  - id: semver-ranges
+    label: SemVer ranges in manifests
     summary: >-
-      Self-identifying filename and the simplest parser, but no comments and
-      less comfortable to edit by hand.
-  - id: skill-front-matter
-    label: Fields inside SKILL.md front matter
+      Skills declare the range of core versions they tolerate, familiar from
+      package managers, at the cost of a range grammar and an ambiguous core in
+      force.
+  - id: separate-format-versions
+    label: As the first option, but document formats carry a format version separate from the core version
     summary: >-
-      One file, but collides with front matter that agent hosts parse and
-      validate by their own rules.
-recommended: patstack-yaml
+      A core release that does not change a format never invalidates
+      documents, at the cost of a second version axis to check.
+  - id: url-schema-ids
+    label: As the first option, but schema ids under a domain or repository URL the maintainer controls
+    summary: >-
+      Schemas become resolvable by URL for editors and validators, once a
+      stable domain or repository URL exists.
+recommended: single-core-version
 rationale: >-
-  A self-identifying filename makes discovery a filename match, YAML parsing is
-  already required for front matter, and declared topics make cross-skill reuse
-  and conflict detection mechanical; SKILL.md front matter collides with
-  vendor-parsed fields.
+  One number to check, and exactness during 0.x avoids promising compatibility
+  before any has been demonstrated. Separate format versions are the answer if
+  lockstep upgrades across skills on one machine prove painful, and URL
+  schema ids become attractive once a stable domain exists.

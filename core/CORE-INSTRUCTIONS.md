@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: none
-- Depends on proposed ADRs: ADR-0006, ADR-0007, ADR-0008, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0014, ADR-0015, ADR-0016, ADR-0017, ADR-0019, ADR-0020, ADR-0022, ADR-0023, ADR-0024 (the union of the proposed markers of the requirements this document cites)
+- Depends on proposed ADRs: ADR-0006, ADR-0007, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0014, ADR-0015, ADR-0016, ADR-0017, ADR-0019, ADR-0020, ADR-0022, ADR-0023, ADR-0024 (the union of the proposed markers of the requirements this document cites)
 
 ## Purpose
 
@@ -353,7 +353,7 @@ The example abbreviates the block to one line so that this document keeps exactl
 |---|---|---|
 | [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
 | [ADR-0007](../docs/adr/0007-decision-record-placement.md) | Decision record placement | Proposed |
-| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Proposed |
+| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Approved |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | Proposed |
 | [ADR-0011](../docs/adr/0011-trusted-revision.md) | Trusted revision | Proposed |

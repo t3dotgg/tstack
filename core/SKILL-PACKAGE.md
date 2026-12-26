@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: PS-PKG
-- Depends on proposed ADRs: ADR-0006, ADR-0008, ADR-0009, ADR-0010, ADR-0013, ADR-0014, ADR-0015, ADR-0016, ADR-0017, ADR-0022
+- Depends on proposed ADRs: ADR-0006, ADR-0009, ADR-0010, ADR-0013, ADR-0014, ADR-0015, ADR-0016, ADR-0017, ADR-0022
 
 ## Purpose
 
@@ -47,7 +47,7 @@ A skill package is one directory holding one skill. This layout is owned here; o
 ```
 skills/<skill-id>/
   SKILL.md                    required; Agent Skills front matter: name (= id), description; contains the patstack-core block
-  patstack.yaml               required skill manifest (filename proposed, ADR-0008)
+  patstack.yaml               required skill manifest (ADR-0008)
   templates/<CONTRACT>.md     template of the primary contract (status: proposed)
   references/<CONTRACT>.md    optional reference standards (kind baseline, profile = skill id, own version)
   scripts/                    optional deterministic tools declared in the manifest
@@ -64,7 +64,7 @@ Paths in the layout have three different standings:
 
 The core reads only `SKILL.md`, `patstack.yaml`, `scenarios.yaml` and the files the manifest names (the template, the reference standards, the files named by `steps` paths and the declared tools). Every other file in the package, such as a supporting file that a declared tool loads or a file an adapter adds (section 11), carries no Pat Stack meaning.
 
-**PS-PKG-001** [static] A skill package MUST contain, at its root, the skill instructions file `SKILL.md` and a skill manifest named `patstack.yaml`. (proposed: ADR-0008)
+**PS-PKG-001** [static] A skill package MUST contain, at its root, the skill instructions file `SKILL.md` and a skill manifest named `patstack.yaml`.
 
 ## 2. Installation independence
 
@@ -151,9 +151,9 @@ Deliberately absent. The manifest is a closed object, so each of these is a sche
 
 Rules that JSON Schema cannot express are static checks ([CONFORMANCE](CONFORMANCE.md) section 2): `steps` anchors resolve and paths contain no `..` segment (CHK-005); the template validates (CHK-007); each reference standard validates (CHK-008); verification references resolve (CHK-009); topic declarations hold (CHK-014); no `repo:` reference beyond declared information contracts (CHK-016).
 
-**PS-PKG-002** [static] The skill manifest MUST validate against `schemas/skill-manifest.schema.json`. (proposed: ADR-0008)
+**PS-PKG-002** [static] The skill manifest MUST validate against `schemas/skill-manifest.schema.json`.
 
-**PS-PKG-004** [static] Every path in the skill manifest MUST be relative, MUST stay inside the package and MUST resolve to an existing file; every `steps` anchor MUST resolve to a heading of the named file by the heading slug rule of [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) section 2. (proposed: ADR-0006, ADR-0008)
+**PS-PKG-004** [static] Every path in the skill manifest MUST be relative, MUST stay inside the package and MUST resolve to an existing file; every `steps` anchor MUST resolve to a heading of the named file by the heading slug rule of [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) section 2. (proposed: ADR-0006)
 
 ## 5. Lifecycle extensions
 
@@ -174,7 +174,7 @@ Added steps add work; they never remove, reorder or replace core steps ([SKILL-C
 
 A skill with no primary contract still declares `lifecycle.bootstrap`, because all six keys are required; `core` is the sensible value, since the stage is always `skipped` with `no-primary-contract` (PS-BST-001) and steps declared for it never run.
 
-**PS-PKG-014** [static] `lifecycle.resolve` and `lifecycle.persist` MUST be `core`; a manifest MUST NOT declare `steps` for any stage other than `discover` (observation steps only), `bootstrap`, `execute` and `validate`. (proposed: ADR-0008)
+**PS-PKG-014** [static] `lifecycle.resolve` and `lifecycle.persist` MUST be `core`; a manifest MUST NOT declare `steps` for any stage other than `discover` (observation steps only), `bootstrap`, `execute` and `validate`.
 
 ## 6. Contracts, topics, templates and reference standards
 
@@ -191,7 +191,7 @@ The filename of each declared information contract derives from its type (PS-CNT
 
 The primary contract entry names a template: an information contract with `status: proposed`, of the declared contract type, from which bootstrap builds the proposed primary contract (PS-BST-002). Its format, including placeholders and type-specific headings, is defined in [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) section 11. Every topic used by a record in the template is a declared topic (PS-PKG-013).
 
-**PS-PKG-005** [static] At most one entry of `contracts[]` MUST have `role: primary`; the primary entry MUST name a template that validates as an information contract with `status: proposed` and the declared contract type. (proposed: ADR-0006, ADR-0008)
+**PS-PKG-005** [static] At most one entry of `contracts[]` MUST have `role: primary`; the primary entry MUST name a template that validates as an information contract with `status: proposed` and the declared contract type. (proposed: ADR-0006)
 
 ### 6.3 Topic declarations
 
@@ -208,7 +208,7 @@ Several skills can declare the same topic, typically on a shared contract type s
 
 Changing the option ids or option values of a declared topic invalidates the agreement other skills rely on and leaves existing records holding ids or values that no longer match; a skill release that does so is a breaking change in its SemVer `version`.
 
-**PS-PKG-013** [static] The manifest `topics[]` MUST declare every topic the skill can ask or resolve, singly or through a topic family `<contract-type>.*` whose `kind` is `choice` or `information` and which declares no options, except `task.` and `patstack.` topics; each declared topic's or family's prefix MUST be a declared contract type; a `choice` topic with options MUST declare their ids; the skill whose `role: primary` is a contract type owns that type's topic declarations, and any other skill MUST copy the owner's declaration verbatim (kind, option ids and option values) and MUST NOT declare a family of that type that the owner does not declare; a `choice` topic of a contract type that has no owning skill MUST be declared without options (checked per package against the owner's manifest, CHK-015). (proposed: ADR-0008)
+**PS-PKG-013** [static] The manifest `topics[]` MUST declare every topic the skill can ask or resolve, singly or through a topic family `<contract-type>.*` whose `kind` is `choice` or `information` and which declares no options, except `task.` and `patstack.` topics; each declared topic's or family's prefix MUST be a declared contract type; a `choice` topic with options MUST declare their ids; the skill whose `role: primary` is a contract type owns that type's topic declarations, and any other skill MUST copy the owner's declaration verbatim (kind, option ids and option values) and MUST NOT declare a family of that type that the owner does not declare; a `choice` topic of a contract type that has no owning skill MUST be declared without options (checked per package against the owner's manifest, CHK-015).
 
 ### 6.4 Reference standards
 
@@ -219,7 +219,7 @@ A reference standard is a baseline shipped inside the skill package as a default
 - It applies only when no installed organization or team profile provides a baseline for its contract type (PS-KNR-012), and never above the authority the authority-by-source table gives it (PS-AUT-002). It never selects `policy-bootstrap` ([SKILL-CONTRACT](SKILL-CONTRACT.md) section 4).
 - A raw bootstrap proposal lists it in `baselines[]` with its own version (PS-BST-008), so a later release of the reference standard is reported as drift like any other baseline update.
 
-**PS-PKG-006** [static] Each reference standard MUST validate as a baseline whose `profile` equals the skill `id`, whose `contract` is a declared contract type, and which carries its own `version`. (proposed: ADR-0006, ADR-0008)
+**PS-PKG-006** [static] Each reference standard MUST validate as a baseline whose `profile` equals the skill `id`, whose `contract` is a declared contract type, and which carries its own `version`. (proposed: ADR-0006)
 
 ## 7. Effects and tools
 
@@ -256,7 +256,7 @@ Tools live in the package, so installing the skill installs them; a tool never d
 
 A skill with nothing to verify declares an empty list and states the reason in `SKILL.md` ([SKILL-CONTRACT](SKILL-CONTRACT.md) section 9).
 
-**PS-PKG-011** [static] Verification declarations MUST have unique ids, and each MUST name at most one of `tool` (a declared tool id) or `command_topic` (a declared topic of kind `command`), and the named `tool` or `command_topic` MUST be declared. (proposed: ADR-0008)
+**PS-PKG-011** [static] Verification declarations MUST have unique ids, and each MUST name at most one of `tool` (a declared tool id) or `command_topic` (a declared topic of kind `command`), and the named `tool` or `command_topic` MUST be declared.
 
 ## 9. Core instruction delivery
 
@@ -451,7 +451,7 @@ description: Evidence-based code review against the repository's review contract
 | [ADR-0002](../docs/adr/0002-quarantine-tstack-prior-art.md) | Quarantine of tstack prior art | Approved |
 | [ADR-0003](../docs/adr/0003-specification-only-foundation.md) | Specification-only foundation | Approved |
 | [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
-| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Proposed |
+| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Approved |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | Proposed |
 | [ADR-0013](../docs/adr/0013-profile-distribution.md) | Profile distribution | Proposed |

@@ -2,8 +2,8 @@
 patstack: decision-record/0.1
 id: ADR-0008
 kind: choice
-status: proposed
-origin: drafted
+status: approved
+origin: asked
 title: Manifest format
 topic: patstack.manifest-format
 statement: >-
@@ -37,13 +37,17 @@ rationale: >-
   already required for front matter, and declared topics make cross-skill reuse
   and conflict detection mechanical; SKILL.md front matter collides with
   vendor-parsed fields.
+selected: patstack-yaml
+value: patstack-yaml
+approved_by: Patrick Chouinard
+approved_on: "2026-12-25"
 ---
 
 # ADR-0008: Manifest format
 
 ## Status
 
-Proposed on 2026-12-03. Drafted by an agent (`origin: drafted`); awaiting a decision by the maintainer ([process](README.md#process)).
+Approved on 2026-12-25 by Patrick Chouinard. Proposed on 2026-12-03 as an agent's draft; the maintainer answered its question, so the record carries `origin: asked` ([process](README.md#process)). Not superseded.
 
 ## Context
 
@@ -100,7 +104,11 @@ Option A. A self-identifying filename makes discovery a filename match, the YAML
 
 ## Decision
 
-None yet. This section is completed by the maintainer when the ADR is decided.
+Decided by Patrick Chouinard on 2026-12-25, as recommended: option A (`patstack-yaml`), in all three of its parts:
+
+- **File and serialization:** `patstack.yaml` at the package root, in the Pat Stack YAML subset. The subset itself is defined by [ADR-0006](0006-contract-representation.md), which is still proposed.
+- **Topics:** the manifest declares, in `topics[]`, every topic the skill may ask or resolve.
+- **Fixed stages:** `lifecycle.resolve` and `lifecycle.persist` accept only `core`.
 
 ## Consequences
 
@@ -108,16 +116,16 @@ None yet. This section is completed by the maintainer when the ADR is decided.
 - `schemas/skill-manifest.schema.json` and its fixtures (including the JSON-form fixture) follow option A.
 - `docs/AUTHORING-GUIDE.md` and the reference skills of INTENT Phase 3 use `patstack.yaml`.
 - Topics may be declared one by one or through a topic family `<contract-type>.*`, so a skill that asks open-ended questions about its contract type, such as a design interrogation, can keep its answers without declaring every subject in advance; the agent reuses the topic of an existing record of the family before coining one (PS-PKG-013, PS-INT-052). The skill that holds a contract type as `role: primary` owns that type's topic declarations, and other skills copy them, which CHK-015 compares per package.
-- Requirements in KNR, BST, EXE and CNF that read manifest fields (declared contract types, templates and reference standards, tools, effects, topics, scenario applicability) also carry this ADR's proposed marker and are listed below.
-- Choosing option B or C changes only the filename in PKG and the static checks; choosing option D moves the schema into `SKILL.md` front matter and makes PS-PKG-003 vendor-dependent.
+- Requirements in KNR, BST, EXE and CNF that read manifest fields (declared contract types, templates and reference standards, tools, effects, topics, scenario applicability) also depend on this decision and are listed below.
+- Option B or C would have changed only the filename in PKG and the static checks; option D would have moved the schema into `SKILL.md` front matter and made PS-PKG-003 vendor-dependent.
+- This decision settles the manifest format for the following requirements, which no longer carry a proposed marker naming this ADR. Those that also depend on another proposed ADR keep its marker:
+  - PS-PKG-001, PS-PKG-002, PS-PKG-004, PS-PKG-005, PS-PKG-006, PS-PKG-011, PS-PKG-013, PS-PKG-014
+  - PS-KNR-001, PS-KNR-016, PS-KNR-017, PS-KNR-051
+  - PS-INT-002, PS-INT-052
+  - PS-BST-002, PS-BST-008
+  - PS-EXE-003, PS-EXE-005, PS-EXE-006, PS-EXE-013
+  - PS-CNF-009
 
 ## Dependent requirements
 
-Requirements whose proposed marker names this ADR:
-
-- PS-PKG-001, PS-PKG-002, PS-PKG-004, PS-PKG-005, PS-PKG-006, PS-PKG-011, PS-PKG-013, PS-PKG-014
-- PS-KNR-001, PS-KNR-016, PS-KNR-017, PS-KNR-051
-- PS-INT-002, PS-INT-052
-- PS-BST-002, PS-BST-008
-- PS-EXE-003, PS-EXE-005, PS-EXE-006, PS-EXE-013
-- PS-CNF-009
+None. This ADR is approved.

@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: PS-KNR
-- Depends on proposed ADRs: ADR-0006, ADR-0008, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0015, ADR-0016, ADR-0019, ADR-0020, ADR-0023, ADR-0024
+- Depends on proposed ADRs: ADR-0006, ADR-0009, ADR-0010, ADR-0011, ADR-0012, ADR-0013, ADR-0015, ADR-0016, ADR-0019, ADR-0020, ADR-0023, ADR-0024
 
 ## Purpose
 
@@ -47,7 +47,7 @@ It cites, and never restates:
 
 ## Conventions
 
-Keywords, requirement IDs, verification tags, proposed markers and data conventions follow [core/README.md](README.md#conventions). Core 0.1 is a draft: every requirement below is a proposal, and its `(proposed: ...)` marker names the proposed ADRs whose decision would change it.
+Keywords, requirement IDs, verification tags, proposed markers and data conventions follow [core/README.md](README.md#conventions). Core 0.1 is a draft: apart from what ADR-0008 decides about the skill manifest, every requirement below is a proposal, and its `(proposed: ...)` marker names the proposed ADRs whose decision would change it.
 
 ## 1. The run context
 
@@ -115,7 +115,7 @@ All reads are core reads (PS-EXE-012).
 
 A declared contract type is the `contract` value of an entry of the manifest `contracts[]`, primary or consumed. `<CONTRACT>.md` is the contract type upper-cased plus `.md` (PS-CNT-002): `tech-stack` gives `TECH-STACK.md`.
 
-**PS-KNR-001** [trace] Discovery MUST consult exactly the locations of the discovery order (this section), in order: every scope root for each contract type the manifest declares, plus every installed organization baseline of any contract type; nothing else is a knowledge source. (proposed: ADR-0008, ADR-0009, ADR-0013, ADR-0024)
+**PS-KNR-001** [trace] Discovery MUST consult exactly the locations of the discovery order (this section), in order: every scope root for each contract type the manifest declares, plus every installed organization baseline of any contract type; nothing else is a knowledge source. (proposed: ADR-0009, ADR-0013, ADR-0024)
 
 ### 3.1 Scope roots
 
@@ -271,7 +271,7 @@ An excluded document provides nothing: it supplies no effective item, it does no
 
 The manifest is validated by steps 2 to 5. An incompatible manifest (step 4) is not an `invalid-source` finding: `discover` is `blocked` with a `drift` finding coded `version-incompatible` (PS-PKG-008, PS-DRF-006). Any other failure leaves the run without the declarations every later step depends on.
 
-**PS-KNR-051** [trace] When the skill manifest is absent, unreadable or fails a validation step other than the core version check, `discover` MUST be `failed`, and an `invalid-source` finding coded by the first failing step (`schema-invalid` when the manifest is absent or unreadable) names the manifest. (proposed: ADR-0008)
+**PS-KNR-051** [trace] When the skill manifest is absent, unreadable or fails a validation step other than the core version check, `discover` MUST be `failed`, and an `invalid-source` finding coded by the first failing step (`schema-invalid` when the manifest is absent or unreadable) names the manifest.
 
 ## 8. Effective baselines per contract type
 
@@ -287,7 +287,7 @@ Installed profiles replace the reference standard; they do not outrank it. A ref
 
 An organization baseline of a contract type the manifest does not declare is loaded (PS-KNR-001) and constrains the run without entering topic resolution. This is how a mandate such as "never log secrets" in an organization `SECURITY.md` reaches a skill that declares only `review`.
 
-**PS-KNR-016** [trace] For an organization baseline whose contract type the manifest does not declare, only its `must` items MUST be effective; they constrain `execute`, resolve no topics and trigger no questions. (proposed: ADR-0008, ADR-0013)
+**PS-KNR-016** [trace] For an organization baseline whose contract type the manifest does not declare, only its `must` items MUST be effective; they constrain `execute`, resolve no topics and trigger no questions. (proposed: ADR-0013)
 
 The baselines of the primary contract's type are also the discovery fact "an organization or team profile provides a baseline for its type" that the mode table consumes (PS-SKL-003); a reference standard never contributes to that fact.
 
@@ -391,7 +391,7 @@ A consumed contract is knowledge the skill uses but does not bootstrap. Its abse
 
 A declared consumed contract is absent at every scope root when discovery finds no document of its type at the repository root, at the user root, in any installed profile directory, or among the skill's reference standards. A document that exists but is invalid is not absent; it is reported under section 7.
 
-**PS-KNR-017** [trace] A declared consumed contract that is absent at every scope root MUST produce a `knowledge-gap` finding coded `contract-missing` (`info`), and the run continues. (proposed: ADR-0008, ADR-0009)
+**PS-KNR-017** [trace] A declared consumed contract that is absent at every scope root MUST produce a `knowledge-gap` finding coded `contract-missing` (`info`), and the run continues. (proposed: ADR-0009)
 
 When the operator later keeps an answer for that contract type at `repository` or `user` scope, `persist` proposes creating the contract in minimal form (PS-DEC-013). Other knowledge gaps are detected and reported by [GOVERNANCE-DRIFT](GOVERNANCE-DRIFT.md) (PS-DRF-009).
 
@@ -530,7 +530,7 @@ The last row shows why profile maintainers benefit from running the static docum
 | ADR | Title | Status |
 |---|---|---|
 | [ADR-0006](../docs/adr/0006-contract-representation.md) | Contract representation | Proposed |
-| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Proposed |
+| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Approved |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | Proposed |
 | [ADR-0011](../docs/adr/0011-trusted-revision.md) | Trusted revision | Proposed |

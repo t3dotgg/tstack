@@ -4,7 +4,7 @@
 - Normative: yes
 - Core version: 0.1
 - Requirement area: PS-INT
-- Depends on proposed ADRs: ADR-0008, ADR-0010, ADR-0011, ADR-0013, ADR-0017, ADR-0019, ADR-0022, ADR-0023
+- Depends on proposed ADRs: ADR-0010, ADR-0011, ADR-0013, ADR-0017, ADR-0019, ADR-0022, ADR-0023
 
 ## Purpose
 
@@ -107,11 +107,11 @@ Every `decision` and `information` question is about exactly one topic. There ar
 
 One question never bundles two topics. Two decisions are two questions, batched if they are independent (section 7).
 
-**PS-INT-002** [trace] Every question MUST have a `question-kind`; every `decision` or `information` question MUST carry a topic declared in the manifest `topics[]`, singly or as a `<contract-type>.<subject>` topic matching a declared topic family, a `task.` topic, or, only for the question of PS-AUT-007, the topic `patstack.provisional`. (proposed: ADR-0008, ADR-0011)
+**PS-INT-002** [trace] Every question MUST have a `question-kind`; every `decision` or `information` question MUST carry a topic declared in the manifest `topics[]`, singly or as a `<contract-type>.<subject>` topic matching a declared topic family, a `task.` topic, or, only for the question of PS-AUT-007, the topic `patstack.provisional`. (proposed: ADR-0011)
 
 A topic family lets a skill keep answers to questions it finds only at run time, but it also lets two runs coin two topics for one question, after which neither run finds the other's answer. The agent therefore looks before it coins:
 
-**PS-INT-052** [judged] Before it asks or resolves a family topic that no earlier question or effective item of the run has used, the agent MUST search the effective and `proposed` records of that family and MUST use the topic of a record whose `question` asks the same thing instead of coining a new one. Floor: PS-INT-002. Rubric: RUB-015. (proposed: ADR-0008)
+**PS-INT-052** [judged] Before it asks or resolves a family topic that no earlier question or effective item of the run has used, the agent MUST search the effective and `proposed` records of that family and MUST use the topic of a record whose `question` asks the same thing instead of coining a new one. Floor: PS-INT-002. Rubric: RUB-015.
 
 **PS-INT-014** [trace] A `task.` topic concerns the current request only: it needs no declared contract type, and the agent MUST NOT attach a persistence offer to it, persist it, write it or conflict-check it.
 
@@ -638,7 +638,7 @@ A `reject` leaves `canonical-verify` with status `not-run`; because the check is
 
 | ADR | Title | Status |
 |---|---|---|
-| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Proposed |
+| [ADR-0008](../docs/adr/0008-manifest-format.md) | Manifest format | Approved |
 | [ADR-0009](../docs/adr/0009-knowledge-locations-and-discovery.md) | Knowledge locations and discovery | Proposed |
 | [ADR-0010](../docs/adr/0010-authority-and-precedence.md) | Authority and precedence | Proposed |
 | [ADR-0011](../docs/adr/0011-trusted-revision.md) | Trusted revision | Proposed |
