@@ -8,7 +8,13 @@ const schemasDir = resolve(import.meta.dirname, '../../schemas');
 
 interface SchemaFile {
   $id: string;
-  $defs?: Record<string, { allOf?: { not?: { enum?: string[] } }[] }>;
+  $defs?: Record<
+    string,
+    {
+      allOf?: { not?: { enum?: string[] } }[];
+      properties?: { topic?: { not?: { pattern?: string } } };
+    }
+  >;
 }
 
 const load = (name: string): SchemaFile =>
@@ -29,6 +35,18 @@ function reservedContractTypes(): ReadonlySet<string> {
 
 export const RESERVED_CONTRACT_TYPES = reservedContractTypes();
 
+function reservedTopicPrefix(): RegExp {
+  const { $defs } = load('skill-manifest');
+  const pattern = $defs?.['topic-declaration']?.properties?.topic?.not?.pattern;
+  if (!pattern) {
+    throw new Error('skill-manifest.schema.json: no reserved topic prefixes');
+  }
+  return new RegExp(pattern, 'u');
+}
+
+/** Matches the topics no manifest declares. */
+export const RESERVED_TOPIC_PREFIX = reservedTopicPrefix();
+
 const ajv = new Ajv2020({ allErrors: true, strict: true, strictRequired: false });
 ajv.addSchema([
   common,
@@ -48,7 +66,8 @@ const validators: Record<Kind, ValidateFunction> = {
   'decision-record': compiled('decision-record'),
 };
 
-const escapeSegment = (key: string): string => key.replaceAll('~', '~0').replaceAll('/', '~1');
+export const escapeSegment = (key: string): string =>
+  key.replaceAll('~', '~0').replaceAll('/', '~1');
 
 function toViolation({ keyword, instancePath, params, message }: ErrorObject): Violation {
   const unknownKey = keyword === 'additionalProperties';
