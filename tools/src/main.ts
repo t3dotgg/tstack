@@ -111,9 +111,12 @@ function notImplemented(documents: DocumentResult[]): string[] {
 function validate(argv: string[]): Outcome {
   const { files, evaluationDate, kind, roots: given } = readArguments(argv);
   const roots = resolveRoots(given);
-  let loaded: Baselines | undefined;
+  // Wrapped, so that finding none is remembered too.
+  let loaded: { found: Baselines | null } | undefined;
   const baselines =
-    roots.user === null ? null : () => (loaded ??= loadBaselines(roots, evaluationDate));
+    roots.user === null
+      ? null
+      : () => (loaded ??= { found: loadBaselines(roots, evaluationDate) }).found;
 
   const documents = validateAll(files, { evaluationDate, kind, roots, baselines });
   const failed = documents.filter((d) => d.checks.some((c) => c.status === 'fail')).length;

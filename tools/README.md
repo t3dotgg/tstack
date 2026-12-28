@@ -104,7 +104,9 @@ Only files are accepted, never directories: finding documents is not something t
 
 **Templates and reference standards that live inside a repository are validated without `--repo-root`.** They are a skill's starting material, not the repository's own contracts, so judged as part of the repository they look misplaced. Their place is checked together with the whole skill package, which this tool does not do yet.
 
-With `--user-root`, the installed organization baselines are read when a repository contract has to be compared with them. If one of them is broken, the command stops with `invalid-baseline` rather than compare against it. Validate the baseline itself to see what is wrong with it.
+With `--user-root`, the installed organization baselines are read when a repository contract has to be compared with them. If one of them is broken, the command stops with `invalid-baseline` rather than compare against it. Validate the baseline itself to see what is wrong with it. A Markdown file directly in `profiles/organization/`, outside every profile directory, stops the command the same way (a `README.md` or another reserved name is fine there): move it into its profile directory.
+
+If no organization baseline is installed under the user root, there is nothing to compare with and CHK-030 is `not-applicable`. If you expected a comparison, check the path you gave to `--user-root`.
 
 ## Exit codes
 
@@ -114,14 +116,14 @@ With `--user-root`, the installed organization baselines are read when a reposit
 | `1`  | At least one file has a violation.                                 |
 | `2`  | No result: the output is `{"tool", "error": {"code", "message"}}`. |
 
-| Error code              | Cause                                                                       |
-| ----------------------- | --------------------------------------------------------------------------- |
-| `usage`                 | Wrong arguments, or a file or directory that cannot be read.                |
-| `unknown-kind`          | A file has no readable `patstack:` tag and no `--kind` was given.           |
-| `unsupported-kind`      | A file is tagged as a kind this tool does not handle, such as a run report. |
-| `invalid-baseline`      | An installed organization baseline or profile link is broken.               |
-| `context-in-repository` | The user root or an installed profile leads into the repository.            |
-| `internal`              | A fault in the tool.                                                        |
+| Error code              | Cause                                                                                       |
+| ----------------------- | ------------------------------------------------------------------------------------------- |
+| `usage`                 | Wrong arguments, or a file or directory that cannot be read.                                |
+| `unknown-kind`          | A file has no readable `patstack:` tag and no `--kind` was given.                           |
+| `unsupported-kind`      | A file is tagged as a kind this tool does not handle, such as a run report.                 |
+| `invalid-baseline`      | An installed organization baseline is broken or misplaced, or a profile link leads nowhere. |
+| `context-in-repository` | The user root or an installed profile leads into the repository.                            |
+| `internal`              | A fault in the tool.                                                                        |
 
 A file that cannot be taken is never skipped: every such file is named, and no results are printed.
 
@@ -139,7 +141,7 @@ Not implemented:
 | CHK-001, 003, 007, 008, 010, 012, 015 | A skill package as a whole.                      |
 | CHK-040 to CHK-053                    | Run reports, which are not supported at all yet. |
 
-Implemented only in part, and reported under `not_checked`: CHK-004, 005, 014 and 016 need the rest of the skill package, and CHK-021 needs a root to judge a filename and placement. CHK-030 and CHK-032 report `not-applicable` when the run has no baselines to compare with, or no profile the file belongs to.
+Implemented only in part, and reported under `not_checked`: CHK-004, 005, 014 and 016 need the rest of the skill package, and CHK-021 needs a root to judge a filename and placement. CHK-030 reports `not-applicable` without `--user-root`, when no organization baseline is installed under it, and for a user's own contract. CHK-032 reports `not-applicable` for a baseline that is not in a profile directory under `--user-root`.
 
 The behaviour of a skill when it runs is not tested by anything here. The repository's checks on itself, such as CHK-064 (the rules for its ADRs), are not part of this command: an ADR is validated here as a decision record and nothing more.
 

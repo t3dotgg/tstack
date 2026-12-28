@@ -225,6 +225,23 @@ describe('patstack validate', () => {
     }
   });
 
+  const COPIED = join(fixturesDir, 'invalid/contract/010-copied-mandatory.md');
+
+  it('does not pass a comparison with no organization baseline', () => {
+    const { status, output } = validate(COPIED, '--user-root', tree(), ...DATE);
+    expect(status).toBe(0);
+    const found = output.documents?.[0]?.checks.find((c) => c.check === 'CHK-030');
+    expect(found?.status).toBe('not-applicable');
+  });
+
+  it('stops at a baseline outside every profile directory', () => {
+    const user = tree({ 'profiles/organization/REVIEW.md': baseline('acme') });
+    const { status, output } = validate(COPIED, '--user-root', user, ...DATE);
+    expect(status).toBe(2);
+    expect(output.error?.code).toBe('invalid-baseline');
+    expect(output.error?.message).toContain('user:profiles/organization/REVIEW.md');
+  });
+
   it('gives the same output from another working directory', () => {
     const args = ['validate', VALID, INVALID, ...DATE];
     expect(spawn(args, '/').stdout).toBe(spawn(args).stdout);

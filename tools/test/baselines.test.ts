@@ -12,9 +12,14 @@ const PATH = 'profiles/organization/acme/REVIEW.md';
 const RULE = 'Every change is reviewed by a second engineer.';
 const APPROVED = ['status: approved', 'force: must'];
 
-const loadFrom = (userRoot: string, repoRoot: string | null = null): Baselines =>
+const loadFrom = (userRoot: string, repoRoot: string | null = null): Baselines | null =>
   loadBaselines(resolveRoots({ repoRoot, userRoot }), DATE);
-const load = (files: Record<string, string>): Baselines => loadFrom(tree(files));
+const load = (files: Record<string, string>): Baselines | null => loadFrom(tree(files));
+
+function read(baselines: Baselines | null): Baselines {
+  if (!baselines) throw new Error('no baseline was read');
+  return baselines;
+}
 
 describe('loadBaselines', () => {
   it('collects the mandatory items and rules of the organization profiles', () => {
@@ -32,41 +37,88 @@ describe('loadBaselines', () => {
     ]
       .map((block, index) => block.replace('review.style', `review.t${String(index)}`))
       .join('');
-    const loaded = load({
-      [PATH]: baseline('acme', rules, decisions),
-      'profiles/team/web/REVIEW.md': baseline('web', '- [WEB-001] MUST: team rule\n'),
-    });
+    const loaded = read(
+      load({
+        [PATH]: baseline('acme', rules, decisions),
+        'profiles/team/web/REVIEW.md': baseline('web', '- [WEB-001] MUST: team rule\n'),
+      }),
+    );
     expect([...loaded.mustItems]).toEqual(
       ['SEC-001', 'SEC-002', 'SEC-004'].map((id) => `org/acme:REVIEW.md#${id}`),
     );
     expect([...loaded.mustRules]).toEqual([`MUST: ${RULE}`, 'MUST NOT: x']);
   });
 
-  it.each([{}, { 'profiles/team/web/REVIEW.md': 'not a baseline' }])(
-    'finds none without organization profiles (%#)',
-    (files: Record<string, string>) => {
-      expect(load(files)).toEqual({ mustItems: new Set(), mustRules: new Set() });
+  it.each<[string, Record<string, string>]>([
+    ['an empty user root', {}],
+    ['only team profiles', { 'profiles/team/web/REVIEW.md': 'not a baseline' }],
+    ['a file where profiles belongs', { profiles: 'x' }],
+    [
+      'an organization profile without a baseline file',
+      {
+        'profiles/organization/.git/REVIEW.md': 'x',
+        'profiles/organization/acme/README.md': 'x',
+        'profiles/organization/acme/License.markdown': 'x',
+        'profiles/organization/acme/.draft.md': 'x',
+        'profiles/organization/acme/notes.txt': 'x',
+        'profiles/organization/acme/old.md/REVIEW.md': 'x',
+      },
+    ],
+  ])('reads none with %s', (_, files) => {
+    expect(load(files)).toBeNull();
+  });
+
+  it('tells a baseline without mandatory items from none', () => {
+    const loaded = load({ [PATH]: baseline('acme', '- [SEC-001] SHOULD: x\n') });
+    expect(loaded).toEqual({ mustItems: new Set(), mustRules: new Set() });
+  });
+
+  // KNOWLEDGE-RESOLUTION section 3.2 rule 6.
+  it.each(['REVIEW.md', 'review.MD', 'Tech Stack.markdown'])(
+    'rejects %s outside every profile directory, without reading it',
+    (name) => {
+      for (const others of [{}, { [PATH]: baseline('acme') }]) {
+        const files = { ...others, [`profiles/organization/${name}`]: 'never read' };
+        const error = toolError(() => load(files));
+        expect(error.code).toBe('invalid-baseline');
+        expect(error.message).toContain(`user:profiles/organization/${name}`);
+        expect(error.message).not.toContain('CHK-');
+      }
     },
   );
 
-  it('ignores what is not a baseline of a profile', () => {
-    const loaded = load({
-      'profiles/organization/REVIEW.md': 'misplaced',
-      'profiles/organization/.git/REVIEW.md': 'x',
-      'profiles/organization/acme/README.md': 'x',
-      'profiles/organization/acme/License.markdown': 'x',
-      'profiles/organization/acme/.draft.md': 'x',
-      'profiles/organization/acme/notes.txt': 'x',
-      'profiles/organization/acme/old.md/REVIEW.md': 'x',
-    });
-    expect(loaded.mustItems.size).toBe(0);
+  it('counts a misplaced link to a file', () => {
+    const user = tree();
+    link(join(tree({ x: '' }), 'x'), user, 'profiles/organization/REVIEW.md');
+    expect(toolError(() => loadFrom(user)).code).toBe('invalid-baseline');
+  });
+
+  it('names a misplaced file together with the other invalid baselines', () => {
+    const { message } = toolError(() =>
+      load({ 'profiles/organization/REVIEW.md': 'x', [PATH]: 'x' }),
+    );
+    expect(message).toContain('user:profiles/organization/REVIEW.md');
+    expect(message).toContain('org/acme:REVIEW.md');
+  });
+
+  it('reports nothing else found beside the profile directories', () => {
+    const files = {
+      'profiles/organization/README.md': 'x',
+      'profiles/organization/Changelog.MARKDOWN': 'x',
+      'profiles/organization/.REVIEW.md': 'x',
+      'profiles/organization/REVIEW.txt': 'x',
+      'profiles/organization/REVIEW': 'x',
+      'profiles/organization/acme.md/notes.txt': 'x',
+      'profiles/team/REVIEW.md': 'x',
+    };
+    expect(load(files)).toBeNull();
   });
 
   it('follows a profile directory that is a symbolic link', () => {
     const elsewhere = tree({ 'REVIEW.md': baseline('acme', `- [SEC-001] MUST: ${RULE}\n`) });
     const user = tree({ 'profiles/organization/x': '' });
     symlinkSync(elsewhere, join(user, 'profiles/organization/acme'));
-    expect([...loadFrom(user).mustItems]).toEqual(['org/acme:REVIEW.md#SEC-001']);
+    expect([...read(loadFrom(user)).mustItems]).toEqual(['org/acme:REVIEW.md#SEC-001']);
   });
 
   it.each<[string, string, string]>([
@@ -100,7 +152,7 @@ describe('loadBaselines', () => {
 describe('loadBaselines and links', () => {
   it('finds nothing without a user root', () => {
     const roots = resolveRoots({ repoRoot: tree(), userRoot: null });
-    expect(loadBaselines(roots, DATE)).toEqual({ mustItems: new Set(), mustRules: new Set() });
+    expect(loadBaselines(roots, DATE)).toBeNull();
   });
 
   it('rejects a baseline file linked into the repository', () => {

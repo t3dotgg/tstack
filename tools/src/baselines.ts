@@ -22,17 +22,32 @@ function isBaselineName(name: string): boolean {
   );
 }
 
+/** The `user:` tokens of the files outside every profile (KNOWLEDGE-RESOLUTION 3.2 rule 6). */
+function misplacedBaselines(user: string | null): string[] {
+  if (user === null) return [];
+  const level = join(user, 'profiles', 'organization');
+  if (!statSync(level, { throwIfNoEntry: false })?.isDirectory()) return [];
+  // Resolving the roots has refused dead links and links into the repository here.
+  return readdirSync(level)
+    .filter((name) => !name.startsWith('.') && isBaselineName(name))
+    .filter((name) => !statSync(join(level, name)).isDirectory())
+    .sort()
+    .map((name) => location('user', null, `profiles/organization/${name}`).token);
+}
+
 /**
- * Reads the baselines of every installed organization profile. Any that fails a check is an
- * `invalid-baseline` error, which names all of them (PS-KNR-053).
+ * Reads the baselines of every installed organization profile, or `null` when there is none to
+ * read. Any that fails a check or is misplaced is an `invalid-baseline` error, which names all of
+ * them (PS-KNR-053).
  */
 export function loadBaselines(
-  { repo, profiles }: ResolvedRoots,
+  { repo, user, profiles }: ResolvedRoots,
   evaluationDate: string,
-): Baselines {
+): Baselines | null {
   const mustItems = new Set<string>();
   const mustRules = new Set<string>();
-  const invalid: string[] = [];
+  const invalid = misplacedBaselines(user).map((token) => `${token} is outside every profile`);
+  let read = 0;
 
   for (const { id, path: dir } of profiles.filter((p) => p.scope === 'organization')) {
     const names = readdirSync(dir).filter((name) => !name.startsWith('.'));
@@ -59,6 +74,7 @@ export function loadBaselines(
         invalid.push(unreadable);
         continue;
       }
+      read += 1;
       const document = readDocument('baseline', bytes);
       const failed = checkDocument({
         ...document,
@@ -85,5 +101,5 @@ export function loadBaselines(
   }
 
   if (invalid.length) throw new ToolError('invalid-baseline', invalid.join('; '));
-  return { mustItems, mustRules };
+  return read ? { mustItems, mustRules } : null;
 }

@@ -18,7 +18,7 @@ export interface ValidateOptions {
   evaluationDate: string;
   kind: Kind | null; // null: the schema tag says
   roots: ResolvedRoots;
-  baselines: (() => Baselines) | null; // null without a user root
+  baselines: (() => Baselines | null) | null; // null without a user root
 }
 
 export const isKind = (value: string): value is Kind =>
