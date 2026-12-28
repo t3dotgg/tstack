@@ -145,6 +145,53 @@ describe('decision blocks', () => {
     },
   );
 
+  it.each([
+    `${FENCE}Patstack-Decision`,
+    `${FENCE}patstack-decision yaml`,
+    `${FENCE}yaml patstack-decision`,
+    `${FENCE}patstack_decision`,
+    `${FENCE}patstack decision`,
+    `${FENCE}\u00a0patstack-decision`,
+    `${FENCE}patstack-decision\u00a0`,
+    '~~~ PATSTACK-DECISION',
+    `- ${FENCE}patstack-decision yaml`,
+  ])('rejects %j, which only resembles a decision block', (opening) => {
+    const closing = opening.startsWith('~') ? '~~~' : FENCE;
+    const result = doc(`${opening}\nid: REV-009\n${opening.startsWith('-') ? '' : closing}\n`);
+    expect(found(result.grammarViolations)).toEqual([['decision-fence', 4]]);
+    expect(result.records).toEqual([]);
+  });
+
+  it('leaves other info strings alone, even if they mention Pat Stack', () => {
+    const result = doc(`${FENCE}yaml title="patstack.yaml"\nid: x\n${FENCE}`);
+    expect(result.grammarViolations).toEqual([]);
+  });
+
+  it.each([
+    ['a record', `${FENCE}sh\necho hi\n\n${RECORD}`, 7],
+    ['rules', `${FENCE}sh\n- [REV-002] MUST: b\n${FENCE}js\nx\n${FENCE}`, 6],
+    ['another record', `${FENCE}patstack-decision\nid: REV-001\n${RECORD}`, 6],
+    ['anything between tildes', `~~~\na\n~~~~ js\n~~~~`, 6],
+    ['what follows a closing fence with a tab', `${FENCE}sh\na\n${FENCE}\t\nb\n${FENCE}`, 6],
+  ])('rejects an unclosed block that swallows %s', (_, body, line) => {
+    expect(found(doc(body).grammarViolations)).toEqual([['nested-fence', line]]);
+  });
+
+  it.each([
+    ['a longer fence', `${FENCE}\`\n${FENCE}js\nx\n${FENCE}\n${FENCE}\``],
+    ['the other character', `~~~\n${FENCE}js\nx\n${FENCE}\n~~~`],
+  ])('allows a fenced example inside %s', (_, body) => {
+    expect(doc(`${body}\n${RECORD}`)).toMatchObject({
+      grammarViolations: [],
+      records: [{ text: 'id: REV-009' }],
+    });
+  });
+
+  it.each(['x', 'patstack-decision'])('reads ```%s``` at column 0 as inline code', (code) => {
+    const result = doc(`${FENCE}${code}${FENCE} is code.\n\n${RECORD}`);
+    expect(result).toMatchObject({ grammarViolations: [], records: [{ text: 'id: REV-009' }] });
+  });
+
   it('does not scan the content of a record', () => {
     const result = doc(`## Rules\n${FENCE}patstack-decision\nwaives:\n- REV-001\n## x\n${FENCE}`);
     expect(result).toMatchObject({ rules: [], labelViolations: [] });
@@ -186,6 +233,12 @@ describe('rule lines', () => {
     expect(rules(body).map((rule) => rule.text)).toEqual(['a']);
   });
 
+  it('reads the rules of the nested markers fixture', () => {
+    const result = fixture('valid/contract/015-nested-markers.md');
+    expect(result.rules.map((rule) => rule.id)).toEqual(['REV-001', 'REV-002', 'REV-003']);
+    expect(result.records).toEqual([]);
+  });
+
   it('gives nested labels their own rules and joins plain nested bullets', () => {
     const result = fixture('valid/contract/013-nested-rules.md');
     expect(result.rules.map((rule) => rule.id)).toEqual(['REV-001', 'REV-002', 'REV-003']);
@@ -220,6 +273,53 @@ describe('rule lines', () => {
     expect(result.labelViolations).toHaveLength(1);
     expect(result.labelViolations[0]?.assertion).toBe('rule-label');
     expect(result.rules).toEqual([]);
+  });
+
+  it.each([
+    ['on the line below its marker', '- [REV-001] MUST: a\n-\n  [REV-002] MUST: b'],
+    ['below a marker with trailing spaces', '- [REV-001] MUST: a\n*  \n\n  [REV-002] MUST: b'],
+    ['after two markers', '- [REV-001] MUST: a\n- - [REV-002] MUST: b'],
+    ['after two indented markers', '- [REV-001] MUST: a\n  1. * [REV-002] MUST: b'],
+  ])('reads a rule %s', (_, body) => {
+    expect(rules(body).map((rule) => [rule.id, rule.text])).toEqual([
+      ['REV-001', 'a'],
+      ['REV-002', 'b'],
+    ]);
+  });
+
+  it.each(['-\n  MUST: x', '- - MUST: x', '-\n  [REV-002] MUTS: x', '- * [REV-002] MUTS: x'])(
+    'rejects the bad label of %j',
+    (body) => {
+      expect(found(doc(`## Rules\n${body}`).labelViolations)).toEqual([['rule-label', 5]]);
+    },
+  );
+
+  it.each([
+    ['in a wrapped line', '- [REV-001] MUST: a\n  [REV-002] MUST: b'],
+    ['below an indented marker', '- [REV-001] MUST: a\n  -\n    [REV-002] MUST: b'],
+    ['in a paragraph', 'Text.\n**[REV-002]** MUST NOT: b'],
+    ['in a paragraph after an empty item', '-\n\n[REV-002] MUST: b'],
+    ['in a quote', 'Text.\n> - [REV-002] SHOULD: b'],
+    ['in a quote inside an item', 'Text.\n- > [REV-002] MAY: b'],
+    ['in a heading', 'Text.\n### [REV-002] MUST: b'],
+    ['after a task box', 'Text.\n- [ ] - [REV-002] MUST: b'],
+    ['with a malformed id', 'Text.\n[REV-2] MUST: b'],
+  ])('rejects a label that starts no item, %s', (_, body) => {
+    const result = doc(`## Rules\n${body}`);
+    expect(found(result.labelViolations)).toEqual([['rule-label', 4 + body.split('\n').length]]);
+    expect(result.rules.map((rule) => rule.id)).not.toContain('REV-002');
+  });
+
+  it('reads a rule wrapped right after its id', () => {
+    expect(rules('- [REV-001]\n  MUST: a').map((rule) => rule.text)).toEqual(['a']);
+  });
+
+  it('allows a wrapped line that only cites a rule', () => {
+    const body =
+      '- [REV-001] MUST: Follow the order of\n  [REV-002] and\n  5.\n- [REV-002] MUST: b';
+    const result = doc(`## Rules\n${body}`);
+    expect(result.labelViolations).toEqual([]);
+    expect(result.rules[0]?.text).toBe('Follow the order of [REV-002] and 5.');
   });
 
   it('does not lose an item that holds a Unicode line separator', () => {
@@ -273,11 +373,14 @@ describe('fixtures', () => {
     },
   );
 
-  it.each(['001', '012', '013', '014', '015', '016'])('rejects the grammar of %s', (number) => {
-    expect(invalid(number).grammarViolations).not.toEqual([]);
-  });
+  it.each(['001', '012', '013', '014', '015', '016', '026', '027'])(
+    'rejects the grammar of %s',
+    (number) => {
+      expect(invalid(number).grammarViolations).not.toEqual([]);
+    },
+  );
 
-  it.each(['009', '024', '025'])('rejects a label of %s', (number) => {
+  it.each(['009', '024', '025', '029', '030'])('rejects a label of %s', (number) => {
     expect(invalid(number).labelViolations).not.toEqual([]);
   });
 });

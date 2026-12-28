@@ -502,6 +502,19 @@
     "description": "A Rules section holding only guidance: plain bullets, a wrapped one, a checkbox, a leading link, and a capitalized keyword without a label."
   },
   {
+    "path": "valid/contract/015-nested-markers.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-004",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Rules after two markers and below a marker that is alone on its line; a wrapped line that cites a rule; an example record inside a longer fence; inline code that looks like a fence."
+  },
+  {
     "path": "invalid/contract/001-no-front-matter.md",
     "schema": "contract",
     "context": null,
@@ -834,6 +847,79 @@
     ],
     "evaluation_date": "2026-12-03",
     "description": "A label misspells its keyword; it is an error, never read as guidance."
+  },
+  {
+    "path": "invalid/contract/026-unclosed-fence-before-decision.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-019"
+    ],
+    "requirements": [
+      "PS-CNT-006",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A code block that is never closed runs into a decision block, which it would hide."
+  },
+  {
+    "path": "invalid/contract/027-misspelled-decision-fence.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-019"
+    ],
+    "requirements": [
+      "PS-CNT-006",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "The info string of a decision block has capital letters."
+  },
+  {
+    "path": "invalid/contract/028-duplicate-id-after-inline-code.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-024"
+    ],
+    "requirements": [
+      "PS-CNT-005",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Inline code in three backticks opens no block, so the record after it is read, and its id is already used."
+  },
+  {
+    "path": "invalid/contract/029-nested-marker-bad-label.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-023"
+    ],
+    "requirements": [
+      "PS-CNT-004"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A misspelled label after two list markers; it is an error, never read as guidance."
+  },
+  {
+    "path": "invalid/contract/030-label-in-paragraph.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-023"
+    ],
+    "requirements": [
+      "PS-CNT-004"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A rule label in a paragraph, where it starts no list item."
   },
   {
     "path": "valid/baseline/001-organization-review.md",

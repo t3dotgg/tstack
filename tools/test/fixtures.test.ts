@@ -37,8 +37,8 @@ const outcome = ({ schema_valid, checks }: DocumentResult) => ({
   failed_checks: failedChecks(checks),
 });
 
-it('has the 85 fixtures that are not run reports', () => {
-  expect(documents).toHaveLength(85);
+it('has the 91 fixtures that are not run reports', () => {
+  expect(documents).toHaveLength(91);
 });
 
 describe.each(documents)('$path', (entry) => {

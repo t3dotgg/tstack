@@ -31,13 +31,17 @@ export interface ParsedDocument {
 // `[^]` rather than `.`: a U+2028 in a line must not hide a heading or a list item.
 const HEADING = /^(#{1,6}) ([^]*)$/;
 const DECISION_OPENING = /^(`{3,})patstack-decision *$/;
-const MISPLACED_DECISION =
-  /^(?:[ \t>]|[-*+][ \t]|\d{1,9}[.)][ \t])*(`{3,}|~{3,})[ \t]*patstack-decision[ \t]*$/;
-const FENCE_OPENING = /^(`{3,}|~{3,})/;
-const LIST_MARKER = /^([ \t]*)(?:[-*+]|\d{1,9}[.)])[ \t]+([^ \t][^]*)$/;
+// As in CommonMark, "```x``` is code" opens nothing: backticks cannot follow a backtick fence.
+const FENCE_OPENING = /^(`{3,}(?=[^`]*$)|~{3,})/;
+const RESEMBLES_DECISION =
+  /^(?:[ \t>]|(?:[-*+]|\d{1,9}[.)]|\[[ x]\])[ \t])*(?:`{3,}(?=[^`]*$)|~{3,})(?:\s*patstack|[^]*patstack-decision)/i;
+const LIST_MARKER =
+  /^([ \t]*)(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:[-*+]|\d{1,9}[.)])(?:[ \t]+([^ \t][^]*)|[ \t]*)$/;
 const ATTEMPTED_LABEL =
   // eslint-disable-next-line no-useless-escape -- verbatim from section 2.4 rule 5
   /^(?:\[[ xX]\][ \t]+)?[*_`]*(?:\[(?![ xX]\][ \t])(?![^\]]*\][(\[])|(?:\S+ )?(?:MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN)[*_`]*:)/;
+const STRAY_LABEL =
+  /^(?:[ \t>]|(?:[-*+]|\d{1,9}[.)]|\[[ xX]\])[ \t])*[*_`]*\[[^\]]*\][*_`]*[ \t]*[*_`]*(?:MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN)[*_`]*:/;
 const RULE_LINE =
   /^\[(?<id>[A-Z][A-Z0-9]{1,9}-[0-9]{3,})\] (?<kw>MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN): (?<text>\S.*)$/;
 
@@ -131,31 +135,49 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
     item = null;
   };
 
+  const rejectStrayLabel = (line: string, number: number): void => {
+    if (!STRAY_LABEL.test(line)) return;
+    result.labelViolations.push(
+      violation('rule-label', `a rule label that does not start a list item: ${line}`, number),
+    );
+  };
+
   const readRulesLine = (line: string, number: number): void => {
     const marker = LIST_MARKER.exec(line);
-    if (marker) {
-      const [, indent = '', text = ''] = marker;
-      if (indent === '' || item === null || ATTEMPTED_LABEL.test(text.trim())) {
-        endItem();
-        item = { lines: [text], line: number, afterBlank: false };
-        return;
-      }
-    }
-    if (item === null) return;
-    if (line.trim() === '') {
-      item.afterBlank = true;
-    } else if (item.afterBlank && !/^[ \t]/.test(line)) {
+    const text = (marker ? (marker[2] ?? '') : line).trim();
+    let first = false; // whether the line holds the first text of an item
+    if (marker && (marker[1] === '' || !item || ATTEMPTED_LABEL.test(text))) {
       endItem();
-    } else {
+      item = { lines: [text], line: number, afterBlank: false };
+      first = true;
+    } else if (line.trim() === '') {
+      if (item) item.afterBlank = true;
+      return;
+    } else if (item?.afterBlank && !/^[ \t]/.test(line)) {
+      endItem();
+    } else if (item) {
+      first = item.lines.every((previous) => previous === '');
       item.lines.push(line);
       item.afterBlank = false;
     }
+    // endItem checks the label that an item starts with: it can be wrapped over several lines.
+    if (!(first && ATTEMPTED_LABEL.test(text))) rejectStrayLabel(line, number);
   };
 
   for (const [index, line] of lines.entries()) {
     const number = firstLine + index;
     if (fence) {
       if (!closes(line, fence.marker)) {
+        // Either this block was never closed, or its content needs a longer fence around it.
+        if (FENCE_OPENING.exec(line)?.[1]?.startsWith(fence.marker)) {
+          result.grammarViolations.push(
+            violation(
+              'nested-fence',
+              `a fence opens inside the block of line ${String(fence.line)}: close that block, or give it a longer fence`,
+              number,
+            ),
+          );
+        }
         fence.content?.push(line);
         continue;
       }
@@ -172,22 +194,23 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
       const level = hashes.length;
       const text = rest.replace(/ +$/, '');
       endItem();
+      if (inRules) rejectStrayLabel(rest, number);
       result.headings.push({ level, text, line: number });
       if (level <= 2) inRules = level === 2 && text === 'Rules';
       continue;
     }
 
     const decision = DECISION_OPENING.exec(line)?.[1];
-    if (!decision && MISPLACED_DECISION.test(line)) {
+    if (!decision && RESEMBLES_DECISION.test(line)) {
       result.grammarViolations.push(
         violation(
           'decision-fence',
-          'a decision block opens with backticks at column 0, directly followed by its info string',
+          'a decision block opens with backticks at column 0, directly followed by "patstack-decision"',
           number,
         ),
       );
     }
-    // A misplaced record at column 0 is still a block: its closing fence must not open one.
+    // A misspelled opening at column 0 is still a block: its closing fence must not open one.
     const opening = decision ?? FENCE_OPENING.exec(line)?.[1];
     if (opening) {
       endItem();
