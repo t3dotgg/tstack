@@ -39,19 +39,25 @@ export function loadBaselines(
     for (const name of names.filter(isBaselineName).sort()) {
       // Built from where it is installed, wherever a link leads.
       const place = location('organization', id, name);
+      const unreadable = `${place.token} cannot be read`;
       let real: string;
-      let bytes: Uint8Array;
       try {
         real = realpathSync.native(join(dir, name));
-        if (statSync(real).isDirectory()) continue;
-        bytes = readFileSync(real);
       } catch {
-        invalid.push(`${place.token} cannot be read`);
+        invalid.push(unreadable);
         continue;
       }
       // A repository must not supply the rules it is checked against (PS-KNR-014).
       if (repo !== null && inside(repo, real)) {
         throw new ToolError('context-in-repository', `${place.token} is inside the repository`);
+      }
+      let bytes: Uint8Array;
+      try {
+        if (statSync(real).isDirectory()) continue;
+        bytes = readFileSync(real);
+      } catch {
+        invalid.push(unreadable);
+        continue;
       }
       const document = readDocument('baseline', bytes);
       const failed = checkDocument({

@@ -54,19 +54,6 @@ export function inside(root: string, path: string): string[] | null {
   return parts[0] === '..' || isAbsolute(rest) ? null : parts;
 }
 
-/** The real path of a directory, `null` for anything else or nothing. A dead link is an error. */
-function directory(path: string): string | null {
-  const entry = lstatSync(path, { throwIfNoEntry: false });
-  if (!entry) return null;
-  try {
-    // Throws where a link leads nowhere, or round in a loop.
-    return statSync(path).isDirectory() ? realpathSync.native(path) : null;
-  } catch (error) {
-    if (!entry.isSymbolicLink()) throw error;
-    throw new ToolError('invalid-baseline', `"${path}" is a link that leads nowhere`);
-  }
-}
-
 // A repository must not be able to supply the user root or a profile (PS-KNR-014).
 function keepOutside(repo: string | null, real: string, path: string): void {
   if (repo !== null && inside(repo, real)) {
@@ -77,20 +64,36 @@ function keepOutside(repo: string | null, real: string, path: string): void {
   }
 }
 
+/**
+ * The real path of a directory the user root leads to, or `null` for anything else or nothing.
+ * What it leads to is kept outside the repository, whatever it is; a dead link is an error.
+ */
+function directory(path: string, repo: string | null): string | null {
+  const entry = lstatSync(path, { throwIfNoEntry: false });
+  if (!entry) return null;
+  let real: string;
+  try {
+    // Throws where a link leads nowhere, or round in a loop.
+    real = realpathSync.native(path);
+  } catch (error) {
+    if (!entry.isSymbolicLink()) throw error;
+    throw new ToolError('invalid-baseline', `"${path}" is a link that leads nowhere`);
+  }
+  keepOutside(repo, real, path);
+  return statSync(real).isDirectory() ? real : null;
+}
+
 function installedProfiles(user: string, repo: string | null): Profile[] {
-  if (directory(join(user, 'profiles')) === null) return [];
+  if (directory(join(user, 'profiles'), repo) === null) return [];
   return (['organization', 'team'] as const).flatMap((scope) => {
     const level = join(user, 'profiles', scope);
-    if (directory(level) === null) return [];
+    if (directory(level, repo) === null) return [];
     return readdirSync(level)
       .filter((id) => !id.startsWith('.'))
       .sort()
       .flatMap((id) => {
-        const installed = join(level, id);
-        const path = directory(installed);
-        if (path === null) return [];
-        keepOutside(repo, path, installed);
-        return [{ scope, id, path }];
+        const path = directory(join(level, id), repo);
+        return path === null ? [] : [{ scope, id, path }];
       });
   });
 }
@@ -130,10 +133,11 @@ export function locate(file: string, { repo, user, profiles }: ResolvedRoots): L
 
   const inRepo = repo === null ? null : under(repo);
   if (inRepo !== null) return location('repository', null, inRepo);
-  for (const { scope, id, path } of profiles) {
-    const found = under(path);
-    if (found !== null) return location(scope, id, found);
-  }
+  // One profile may be linked into another's directory: the deepest one holding the file wins.
+  const [profile] = profiles
+    .filter(({ path }) => under(path) !== null)
+    .sort((a, b) => b.path.length - a.path.length);
+  if (profile) return location(profile.scope, profile.id, under(profile.path) ?? name);
   const inUser = user === null ? null : under(user);
   return inUser === null ? null : location('user', null, inUser);
 }

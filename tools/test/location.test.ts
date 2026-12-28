@@ -169,6 +169,15 @@ describe('a linked profile or baseline', () => {
     expect(place(join(user, PATH), userOnly(user))?.token).toBe('org/acme:REVIEW.md');
   });
 
+  it('belongs to the deepest profile that holds it', () => {
+    const shared = tree({ 'teams/web/REVIEW.md': '' });
+    const user = tree();
+    link(shared, user, 'profiles/organization/acme');
+    link(join(shared, 'teams/web'), user, 'profiles/team/web');
+    const file = join(user, 'profiles/team/web/REVIEW.md');
+    expect(place(file, userOnly(user))?.token).toBe('team/web:REVIEW.md');
+  });
+
   it.each<[string, string, string, string]>([
     ['REVIEW.md', 'other', 'CHK-032', 'profile'],
     ['notes.md', 'acme', 'CHK-021', 'filename'],

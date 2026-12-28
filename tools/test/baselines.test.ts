@@ -1,4 +1,4 @@
-import { symlinkSync } from 'node:fs';
+import { mkdirSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadBaselines, type Baselines } from '../src/baselines.ts';
@@ -110,6 +110,25 @@ describe('loadBaselines and links', () => {
     const error = toolError(() => loadFrom(user, repo));
     expect(error.code).toBe('context-in-repository');
     expect(error.message).toContain('org/acme:REVIEW.md');
+  });
+
+  it.each<[string, string, string]>([
+    ['profiles/organization/acme', 'file', 'a profile linked to a file'],
+    [PATH, 'empty', 'a baseline linked to a directory'],
+    ['profiles', 'empty', 'profiles linked to an empty directory'],
+    ['profiles/organization', 'empty', 'the organization level linked to an empty directory'],
+    ['profiles/organization', 'file', 'the organization level linked to a file'],
+    ['profiles/organization', 'level', 'the organization level holding a link that leads out'],
+    ['profiles/team', 'empty', 'the team level linked to an empty directory'],
+  ])('rejects %s linked into the repository: %s (%s)', (path, target) => {
+    const outside = tree({ 'REVIEW.md': baseline('acme') });
+    const repo = tree({ file: '' });
+    mkdirSync(join(repo, 'empty'));
+    link(outside, repo, 'level/acme');
+    const user = tree();
+    link(join(repo, target), user, path);
+    const error = toolError(() => loadFrom(user, repo));
+    expect(error.code).toBe('context-in-repository');
   });
 
   it('counts a link loop as an invalid baseline', () => {
