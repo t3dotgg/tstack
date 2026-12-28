@@ -1,10 +1,19 @@
 // What several checks of a run report read from it.
 
-import { entries, isMapping, type Entry, type Mapping } from './data.ts';
+import { entries, isMapping, list, type Entry, type Mapping, type Text } from './data.ts';
 
 export const stagesOf = (report: Mapping): Entry[] => entries(report['stages'], '/stages');
 
 export const questionsOf = (report: Mapping): Entry[] => entries(report['questions'], '/questions');
+
+export const writesOf = (report: Mapping): Entry[] => entries(report['writes'], '/writes');
+
+/** The items a write holds, as item references. */
+export const writtenBy = ({ value, pointer }: Entry): Text[] =>
+  list(value['items']).map((item, index) => ({
+    value: `${String(value['path'])}#${String(item)}`,
+    pointer: `${pointer}/items/${String(index)}`,
+  }));
 
 export const answerOf = ({ value }: Entry): Mapping =>
   isMapping(value['answer']) ? value['answer'] : {};

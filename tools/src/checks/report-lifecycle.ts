@@ -3,7 +3,16 @@
 
 import type { Violation } from '../types.ts';
 import { entries, isMapping, list, violation, type Entry, type Mapping } from './data.ts';
-import { answerOf, approvalOf, idsOf, isApproved, questionsOf, stagesOf } from './report-data.ts';
+import {
+  answerOf,
+  approvalOf,
+  idsOf,
+  isApproved,
+  questionsOf,
+  stagesOf,
+  writesOf,
+  writtenBy,
+} from './report-data.ts';
 
 // PS-SKL-001.
 const STAGE_SEQUENCE =
@@ -11,12 +20,12 @@ const STAGE_SEQUENCE =
 
 // The skip reasons of each stage (SKILL-CONTRACT section 3.4). A stage without any never skips.
 const STOPPED = ['upstream-blocked', 'cancelled'];
-const SKIP_REASONS: Record<string, string[]> = {
-  bootstrap: ['contract-execution', 'no-primary-contract', ...STOPPED],
-  resolve: STOPPED,
-  persist: ['nothing-to-persist', 'deferred', 'non-interactive', ...STOPPED],
-  execute: STOPPED,
-};
+const SKIP_REASONS = new Map([
+  ['bootstrap', ['contract-execution', 'no-primary-contract', ...STOPPED]],
+  ['resolve', STOPPED],
+  ['persist', ['nothing-to-persist', 'deferred', 'non-interactive', ...STOPPED]],
+  ['execute', STOPPED],
+]);
 
 const isBlockedOrFailed = ({ value }: Entry): boolean =>
   value['status'] === 'blocked' || value['status'] === 'failed';
@@ -24,9 +33,15 @@ const isBlockedOrFailed = ({ value }: Entry): boolean =>
 const isSkippedFor = ({ value }: Entry, ...reasons: unknown[]): boolean =>
   value['status'] === 'skipped' && reasons.includes(value['reason']);
 
-/** What is wrong with the skip reason of an entry, or with its absence. */
-function skipProblem(entry: Entry, earlier: Entry[], interactive: unknown): string | null {
+/** Whether something kept the run from reaching all of its stages. */
+const isCutShort = (report: Mapping): boolean =>
+  report['outcome'] === 'cancelled' ||
+  stagesOf(report).some((e) => isBlockedOrFailed(e) || isSkippedFor(e, 'cancelled'));
+
+/** What is wrong with the skip reason of the entry at an index, or with its absence. */
+function skipProblem(report: Mapping, entry: Entry, index: number): string | null {
   const { stage, status, reason } = entry.value;
+  const { interactive } = report;
   if (typeof stage !== 'string' || typeof status !== 'string') return null;
   if (status !== 'skipped') {
     if (reason !== undefined) return 'only a skipped entry has a reason';
@@ -34,26 +49,37 @@ function skipProblem(entry: Entry, earlier: Entry[], interactive: unknown): stri
       ? 'a non-interactive run writes nothing, so "persist" is skipped'
       : null;
   }
-  const allowed = SKIP_REASONS[stage];
+  const allowed = SKIP_REASONS.get(stage);
   if (!allowed) return `"${stage}" is never skipped`;
   if (typeof reason !== 'string') return 'a skipped entry needs a reason';
   if (!allowed.includes(reason)) return `"${reason}" is not a reason to skip "${stage}"`;
 
-  const seen = (name: string) => earlier.some((e) => e.value['stage'] === name);
-  if (reason === 'deferred' && (!seen('execute') || seen('validate'))) {
-    return 'only the "persist" entry of a mid-execution re-entry can be deferred';
+  const stages = stagesOf(report);
+  const earlier = stages.slice(0, index);
+  // The first reason that applies is the one recorded (SKILL-CONTRACT section 3.4).
+  if (earlier.some(isBlockedOrFailed) !== (reason === 'upstream-blocked')) {
+    return reason === 'upstream-blocked'
+      ? 'no earlier entry is blocked or failed'
+      : 'the reason is "upstream-blocked" after a blocked or failed entry';
   }
-  if (reason === 'upstream-blocked' && !earlier.some(isBlockedOrFailed)) {
-    return 'no earlier entry is blocked or failed';
-  }
-  if (reason === 'non-interactive' && interactive === true) return 'the run is interactive';
+  if (reason === 'upstream-blocked') return null;
   if (reason === 'cancelled' && interactive === false) {
     return 'no operator can end a non-interactive run';
   }
-  if (stage === 'persist' && interactive === false && reason !== 'upstream-blocked') {
-    return reason === 'non-interactive'
-      ? null
-      : `a non-interactive run skips "persist" with "non-interactive", not "${reason}"`;
+  if (reason === 'non-interactive' && interactive === true) return 'the run is interactive';
+  if (stage === 'persist' && interactive === false && reason !== 'non-interactive') {
+    return `a non-interactive run skips "persist" with "non-interactive", not "${reason}"`;
+  }
+  if (reason === 'deferred') {
+    const isStage = (name: string) => (e: Entry) => e.value['stage'] === name;
+    if (!earlier.some(isStage('execute')) || earlier.some(isStage('validate'))) {
+      return 'only the "persist" entry of a mid-execution re-entry can be deferred';
+    }
+    // PS-SKL-051.
+    const last = stages.findIndex(isStage('validate'));
+    if (!stages.slice(last).some(isStage('persist')) && !isCutShort(report)) {
+      return 'no final "persist" entry follows to write what this one deferred';
+    }
   }
   return null;
 }
@@ -82,7 +108,7 @@ export function checkStages(report: Mapping): Violation[] {
       }
       continue;
     }
-    const problem = skipProblem(entry, stages.slice(0, index), report['interactive']);
+    const problem = skipProblem(report, entry, index);
     if (problem !== null) found.push(violation('skip-reason', entry.pointer, problem));
     stopped = isBlockedOrFailed(entry) && entry.value['stage'] !== 'validate';
   }
@@ -106,35 +132,44 @@ function primaryType(manifest: Mapping): string | null {
   return primary ? String(primary.value['contract']) : null;
 }
 
-/** The mode that the mode table gives (SKILL-CONTRACT section 4.1). */
-function modeFor(type: string, report: Mapping): string {
+const primaryPath = (type: string): string => `repo:${type.toUpperCase()}.md`;
+
+/**
+ * The modes that the mode table allows (SKILL-CONTRACT section 4.1). More than one when the
+ * report does not show enough to choose.
+ */
+function modesFor(type: string, report: Mapping): string[] {
   const loaded = entries(report['sources'], '/sources')
     .map((s) => s.value)
-    .filter((s) => s['loaded_in'] === 'discover' && s['contract'] === type);
-
-  const contracts = loaded.filter(
-    (s) => s['kind'] === 'contract' && s['path'] === `repo:${type.toUpperCase()}.md`,
-  );
-  const trusted = contracts.find((s) => s['trust'] === 'trusted');
-  const provisional = contracts.find((s) => s['trust'] === 'provisional');
-  const admitted = questionsOf(report).some((q) => {
-    const { source, selected } = answerOf(q);
-    const isProvisional = q.value['topic'] === 'patstack.provisional';
-    return isProvisional && source === 'human' && selected === 'use-working-tree';
-  });
-  const contract = admitted ? (provisional ?? trusted) : trusted;
-  if (contract?.['valid'] === true && contract['status'] === 'approved') {
-    return 'contract-execution';
-  }
+    .filter((s) => s['loaded_in'] === 'discover');
 
   const hasBaseline = loaded.some(
     (s) =>
       s['kind'] === 'baseline' &&
+      s['contract'] === type &&
       s['valid'] === true &&
       s['trust'] === 'trusted' &&
       /^(org|team)\//.test(String(s['path'])),
   );
-  return hasBaseline ? 'policy-bootstrap' : 'raw-bootstrap';
+  const bootstrap = hasBaseline ? 'policy-bootstrap' : 'raw-bootstrap';
+  const modeWith = (contract: Mapping | undefined): string =>
+    contract?.['valid'] === true && contract['status'] === 'approved'
+      ? 'contract-execution'
+      : bootstrap;
+
+  // By its path alone: an invalid contract does not say what it is.
+  const contracts = loaded.filter((s) => s['path'] === primaryPath(type));
+  const trusted = contracts.find((s) => s['trust'] === 'trusted');
+  const provisional = contracts.find((s) => s['trust'] === 'provisional');
+  const isAdmitted = questionsOf(report).some((q) => {
+    const { source, selected } = answerOf(q);
+    const isProvisional = q.value['topic'] === 'patstack.provisional';
+    return isProvisional && source === 'human' && selected === 'use-working-tree';
+  });
+  if (!isAdmitted) return [modeWith(trusted)];
+  if (provisional) return [modeWith(provisional)];
+  // Unchanged in the working tree, or deleted there: no source is listed in either case.
+  return [...new Set([modeWith(trusted), bootstrap])];
 }
 
 /** Whether `bootstrap` ran, or was skipped, as the mode the report names says. */
@@ -160,10 +195,17 @@ export function checkMode(report: Mapping, manifest: Mapping | null): Violation[
   const type = manifest ? primaryType(manifest) : undefined;
   const found = checkBootstrap(report, type);
   if (type === undefined || typeof mode !== 'string') return found;
-  const expected = type === null ? 'contract-execution' : modeFor(type, report);
-  return mode === expected
-    ? found
-    : [violation('mode', '/mode', `the mode table gives "${expected}", not "${mode}"`), ...found];
+  const modes = type === null ? ['contract-execution'] : modesFor(type, report);
+  if (modes.includes(mode)) return found;
+  const wanted = modes.map((name) => `"${name}"`).join(' or ');
+  return [violation('mode', '/mode', `the mode table gives ${wanted}, not "${mode}"`), ...found];
+}
+
+/** What the report cannot settle for CHK-041. */
+export function modeGaps(report: Mapping, manifest: Mapping | null): string[] {
+  if (!manifest) return ['mode-table'];
+  const type = primaryType(manifest);
+  return type !== null && modesFor(type, report).length > 1 ? ['working-tree-contract'] : [];
 }
 
 const verificationOf = (report: Mapping): Entry[] =>
@@ -172,10 +214,36 @@ const verificationOf = (report: Mapping): Entry[] =>
 const declaredChecks = (manifest: Mapping | null): Mapping[] =>
   entries(manifest?.['verification'], '/verification').map((c) => c.value);
 
+const isBootstrapMode = (mode: unknown): boolean =>
+  mode === 'raw-bootstrap' || mode === 'policy-bootstrap';
+
+/** Whether the operator refused the bootstrap proposal, which ends the run (PS-BST-009). */
+function isBootstrapRefused(report: Mapping, manifest: Mapping | null): boolean {
+  const type = manifest && primaryType(manifest);
+  const persist = stagesOf(report).find((e) => e.value['stage'] === 'persist');
+  // An empty proposal is not shown, and "persist" is skipped.
+  if (!type || !isBootstrapMode(report['mode']) || persist?.value['status'] === 'skipped') {
+    return false;
+  }
+  // The proposal is approved before anything else (PS-BST-053).
+  const first = questionsOf(report)
+    .filter((q) => q.value['kind'] === 'approval')
+    .find((q) => answerOf(q)['selected'] !== 'modify');
+  if (first?.value['target'] !== primaryPath(type)) return false;
+  const { source, selected } = answerOf(first);
+  return source === 'human' && selected === 'reject';
+}
+
 /** The outcomes that the rest of the report allows (PS-SKL-008). */
-function outcomesOf(report: Mapping, required: ReadonlySet<unknown>): string[] {
+function outcomesOf(
+  report: Mapping,
+  manifest: Mapping | null,
+  required: ReadonlySet<unknown>,
+): string[] {
   const stages = stagesOf(report);
-  if (stages.some((e) => isSkippedFor(e, 'cancelled'))) return ['cancelled'];
+  if (stages.some((e) => isSkippedFor(e, 'cancelled')) || isBootstrapRefused(report, manifest)) {
+    return ['cancelled'];
+  }
 
   const statuses = verificationOf(report)
     .filter(({ value }) => value['required'] === true || required.has(value['check']))
@@ -195,25 +263,34 @@ function outcomesOf(report: Mapping, required: ReadonlySet<unknown>): string[] {
   return report['interactive'] === false ? [outcome] : [outcome, 'cancelled'];
 }
 
-/** Whether the command of a check came from a record in the repository (PS-EXE-005). */
-function isRepositoryCommand(entry: Entry, report: Mapping, manifest: Mapping | null): boolean {
+/**
+ * Whether the command of a check came from a record in the repository (PS-EXE-005), or `null`
+ * when the report does not show it.
+ */
+function isRepositoryCommand(
+  entry: Entry,
+  report: Mapping,
+  manifest: Mapping | null,
+): boolean | null {
   const { check, source } = entry.value;
-  if (typeof source === 'string') return source.startsWith('repo:');
-  // Leaving `source` out must not hide it.
+  if (typeof source === 'string' && source.startsWith('repo:')) return true;
+  // Leaving `source` out, or naming another one, must not hide the record.
   const topic = declaredChecks(manifest).find((c) => c['id'] === check)?.['command_topic'];
-  return entries(report['resolved'], '/resolved').some(
-    ({ value }) =>
-      topic !== undefined &&
-      value['topic'] === topic &&
-      String(value['source']).startsWith('repo:'),
-  );
+  const item = entries(report['resolved'], '/resolved')
+    .filter((r) => topic !== undefined && r.value['topic'] === topic)
+    .map((r) => String(r.value['source']))
+    .find((resolved) => resolved.startsWith('repo:'));
+  if (item === undefined) return false;
+  // `resolved` is as the run left it, so a final "persist" can have come after the command.
+  const last = stagesOf(report).at(-1)?.value;
+  const isWritten = writesOf(report).some((w) => writtenBy(w).some((i) => i.value === item));
+  if (last?.['stage'] !== 'persist' || last['status'] === 'skipped' || !isWritten) return true;
+  return typeof source === 'string' ? false : null;
 }
 
-const repositoryCommandsRun = (report: Mapping, manifest: Mapping | null): Entry[] =>
-  verificationOf(report).filter(
-    (entry) =>
-      ['passed', 'failed', 'error'].includes(String(entry.value['status'])) &&
-      isRepositoryCommand(entry, report, manifest),
+const commandsRun = (report: Mapping): Entry[] =>
+  verificationOf(report).filter((entry) =>
+    ['passed', 'failed', 'error'].includes(String(entry.value['status'])),
   );
 
 function isCommandApproved(entry: Entry, report: Mapping): boolean {
@@ -235,7 +312,7 @@ export function checkOutcome(report: Mapping, manifest: Mapping | null): Violati
   const required = new Set(declared.filter((c) => c['required'] === true).map((c) => c['id']));
   const found: Violation[] = [];
 
-  const outcomes = outcomesOf(report, required);
+  const outcomes = outcomesOf(report, manifest, required);
   if (typeof outcome === 'string' && !outcomes.includes(outcome)) {
     const [expected] = outcomes;
     const message = `the rest of the report gives "${String(expected)}", not "${outcome}"`;
@@ -257,8 +334,10 @@ export function checkOutcome(report: Mapping, manifest: Mapping | null): Violati
     }
   }
   if (report['interactive'] !== false) {
-    for (const entry of repositoryCommandsRun(report, manifest)) {
-      if (isCommandApproved(entry, report)) continue;
+    for (const entry of commandsRun(report)) {
+      if (!isRepositoryCommand(entry, report, manifest) || isCommandApproved(entry, report)) {
+        continue;
+      }
       const message = 'a command from the repository ran without an approval of the same argv';
       found.push(violation('unapproved-command', `${entry.pointer}/approval`, message));
     }
@@ -268,9 +347,14 @@ export function checkOutcome(report: Mapping, manifest: Mapping | null): Violati
 
 /** What the report cannot settle for CHK-047. */
 export function outcomeGaps(report: Mapping, manifest: Mapping | null): string[] {
-  const unattended =
-    report['interactive'] === false && repositoryCommandsRun(report, manifest).length > 0;
-  return [...(manifest ? [] : ['declared-checks']), ...(unattended ? ['allow-repo-commands'] : [])];
+  const origins = commandsRun(report).map((e) => isRepositoryCommand(e, report, manifest));
+  const isUnattended = report['interactive'] === false;
+  return [
+    ...(manifest ? [] : ['declared-checks']),
+    ...(!manifest && isBootstrapMode(report['mode']) ? ['refused-bootstrap'] : []),
+    ...(isUnattended && origins.includes(true) ? ['allow-repo-commands'] : []),
+    ...(origins.includes(null) ? ['command-source'] : []),
+  ];
 }
 
 const EFFECTS = ['read-only', 'workspace-write', 'external-write'];

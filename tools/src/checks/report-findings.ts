@@ -27,31 +27,31 @@ export function checkBlockingBasis(report: Mapping): Violation[] {
   });
 }
 
-const each = (severity: string, codes: string[]): Record<string, string> =>
-  Object.fromEntries(codes.map((code) => [code, severity]));
+const each = (severity: string, kind: string, codes: string[]): [string, string][] =>
+  codes.map((code) => [`${kind}/${code}`, severity]);
 
-// RUN-REPORT section 6. A test compares it with the schema.
-const SEVERITIES: Record<string, Record<string, string>> = {
-  drift: {
-    ...each('warning', [
-      'baseline-updated',
-      'baseline-older',
-      'baseline-unavailable',
-      'derived-item-changed',
-      'expired',
-    ]),
-    ...each('blocking', ['version-incompatible']),
-  },
-  authority: {
-    ...each('warning', ['untrusted-instruction', 'exception-invalid', 'provisional-unconfirmed']),
-    ...each('blocking', [
-      'no-trusted-revision',
-      'effects-exceeded',
-      'context-in-repository',
-      'organization-baseline-invalid',
-    ]),
-  },
-  'invalid-source': each('warning', [
+// RUN-REPORT section 6, by kind and code, or resolution. A test compares it with the schema.
+const SEVERITIES = new Map([
+  ...each('warning', 'drift', [
+    'baseline-updated',
+    'baseline-older',
+    'baseline-unavailable',
+    'derived-item-changed',
+    'expired',
+  ]),
+  ...each('blocking', 'drift', ['version-incompatible']),
+  ...each('warning', 'authority', [
+    'untrusted-instruction',
+    'exception-invalid',
+    'provisional-unconfirmed',
+  ]),
+  ...each('blocking', 'authority', [
+    'no-trusted-revision',
+    'effects-exceeded',
+    'context-in-repository',
+    'organization-baseline-invalid',
+  ]),
+  ...each('warning', 'invalid-source', [
     'schema-invalid',
     'yaml-invalid',
     'syntax-invalid',
@@ -60,19 +60,19 @@ const SEVERITIES: Record<string, Record<string, string>> = {
     'unresolved-reference',
     'version-incompatible',
   ]),
-  'knowledge-gap': each('info', ['contract-missing', 'decision-missing', 'correction']),
-};
-const CONFLICTS = { ...each('blocking', ['blocked']), ...each('info', ['answered', 'deviation']) };
+  ...each('info', 'knowledge-gap', ['contract-missing', 'decision-missing', 'correction']),
+  ...each('blocking', 'conflict', ['blocked']),
+  ...each('info', 'conflict', ['answered', 'deviation']),
+]);
 
 /** The one severity a finding can have, or `undefined` where no table fixes it. */
 function severityOf(finding: Mapping): string | undefined {
   const { kind, code, resolution } = finding;
-  if (kind === 'conflict') return CONFLICTS[String(resolution)];
   if (kind === 'drift' && code === 'practice-divergence') {
     const { basis_authority: authority, basis_force: force } = finding;
     return BINDING.includes(String(authority)) && force === 'must' ? 'blocking' : 'warning';
   }
-  return SEVERITIES[String(kind)]?.[String(code)];
+  return SEVERITIES.get(`${String(kind)}/${String(kind === 'conflict' ? resolution : code)}`);
 }
 
 /** CHK-052, invariant I13. */

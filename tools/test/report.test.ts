@@ -13,10 +13,13 @@ type Stage = Loose<'stage' | 'status' | 'reason'>;
 type Source = Loose<
   'path' | 'trust' | 'valid' | 'loaded_in' | 'kind' | 'contract' | 'status' | 'version'
 >;
-type Question = Loose<'id' | 'stage' | 'target' | 'persistence_offer'> & {
+type Question = Loose<
+  'id' | 'stage' | 'kind' | 'topic' | 'reason' | 'target' | 'persistence_offer'
+> & {
   answer: Loose<'source' | 'selected' | 'text' | 'scope' | 'excluded'>;
 };
 
+type Write = Loose<'path' | 'scope' | 'items' | 'approval'>;
 type Check = Loose<'check' | 'required' | 'status' | 'source' | 'approval' | 'evidence'>;
 
 /** The shape of the valid fixtures, loose enough for the mutations to break it. */
@@ -30,7 +33,7 @@ interface Report {
   resolved: [Loose<'topic' | 'source'>, ...Loose<'topic' | 'source'>[]];
   overridden: [unknown];
   questions: [Question, Question, ...Question[]];
-  writes: [Loose<'path' | 'scope' | 'approval'>];
+  writes: [Write, ...Write[]];
   findings: unknown[];
   verification: [Check, ...Check[]];
   blocked_actions: [Loose<'finding'>];
@@ -136,9 +139,10 @@ describe('all checks', () => {
     expect(check('001', () => undefined).map((c) => c.check)).toEqual(ids);
   });
 
-  it('judges nothing in a report of another core version', () => {
+  it('judges nothing in a report of another core version, and does not pass it', () => {
     const checks = check('001', (r) => (r.patstack = 'run-report/0.2'));
-    expect(new Set(checks.map((c) => c.status))).toEqual(new Set(['not-applicable']));
+    expect(violations(checks, 'CHK-053')).toEqual([['core-version', '/patstack']]);
+    expect(new Set(checks.slice(0, -1).map((c) => c.status))).toEqual(new Set(['not-applicable']));
   });
 
   it.each([null, [], 'x', {}, { stages: 'x', questions: [1], writes: [{}], findings: [null] }])(
@@ -150,19 +154,41 @@ describe('all checks', () => {
     },
   );
 
-  it('survives a report whose every field has the wrong type', () => {
-    const report = readFixture(reportPath('002')) as Mapping;
-    for (const key of Object.keys(report)) {
-      for (const value of [null, 1, 'x', [], [null], [[]], [{}], {}]) {
-        const data = { ...report, [key]: value };
-        const checks = checkReport(data, [], validateSchema('run-report', data), manifest());
-        expect(checks.map((c) => c.check)).toEqual(ids);
+  /** Every copy of a value in which one part, at any depth, is replaced. */
+  function* broken(value: unknown): Generator {
+    yield* [null, 1, 'constructor', [], [null], [[]], [{}], {}];
+    if (typeof value !== 'object' || value === null) return;
+    for (const [key, part] of Object.entries(value)) {
+      for (const other of broken(part)) {
+        yield Array.isArray(value) ? value.with(Number(key), other) : { ...value, [key]: other };
       }
+    }
+  }
+
+  it.each(['002', '005', '006'])('survives any part of %s with a wrong value', (number) => {
+    const skill = manifest();
+    for (const data of broken(readFixture(reportPath(number)))) {
+      expect(checkReport(data, [], [], skill).map((c) => c.check)).toEqual(ids);
     }
   });
 });
 
 describe('stages', () => {
+  it('CHK-040: says whether "upstream-blocked" is missing or out of place', () => {
+    const messages = (mutate: Mutation) =>
+      byId(check('001', mutate), 'CHK-040').violations.map((v) => v.message);
+    expect(messages((r) => (r.stages[4] = skipped('execute', 'upstream-blocked')))).toEqual([
+      '/stages/4: no earlier entry is blocked or failed',
+    ]);
+    const late: Mutation = (r) => {
+      blockedFrom(2)(r);
+      r.stages.push(skipped('persist', 'nothing-to-persist'));
+    };
+    expect(messages(late)).toEqual([
+      '/stages/6: the reason is "upstream-blocked" after a blocked or failed entry',
+    ]);
+  });
+
   cases('CHK-040', [
     [
       'accepts a final persist skipped after a blocked stage',
@@ -175,7 +201,48 @@ describe('stages', () => {
     ],
     ['leaves a status of the wrong type to the schema', '001', (r) => (r.stages[4].status = 1), []],
     ['accepts a mid-execution re-entry', '001', reentry(completed('persist')), []],
-    ['accepts a deferred write', '001', reentry(skipped('persist', 'deferred')), []],
+    [
+      'accepts a deferred write',
+      '001',
+      (r) => {
+        reentry(skipped('persist', 'deferred'))(r);
+        r.stages.push(completed('persist'));
+      },
+      [],
+    ],
+    [
+      'accepts a deferred write that a failed stage prevented',
+      '001',
+      (r) => {
+        reentry(skipped('persist', 'deferred'))(r);
+        r.stages[7] = { stage: 'execute', status: 'failed' };
+      },
+      [],
+    ],
+    [
+      'rejects a deferred write that nothing followed',
+      '001',
+      reentry(skipped('persist', 'deferred')),
+      [['skip-reason', '/stages/6']],
+    ],
+    [
+      'rejects another reason for the final persist after a blocked stage',
+      '001',
+      (r) => {
+        blockedFrom(2)(r);
+        r.stages.push(skipped('persist', 'nothing-to-persist'));
+      },
+      [['skip-reason', '/stages/6']],
+    ],
+    [
+      'rejects a skipped stage of an unknown name',
+      '001',
+      (r) => (r.stages[1].stage = 'constructor'),
+      [
+        ['stage-sequence', '/stages'],
+        ['skip-reason', '/stages/1'],
+      ],
+    ],
     ['accepts a final persist', '001', (r) => r.stages.push(completed('persist')), []],
     ['accepts a cancelled run', '001', (r) => (r.stages[4] = skipped('execute', 'cancelled')), []],
     [
@@ -310,6 +377,20 @@ describe('mode', () => {
   const proposed: Mutation = (r) => (repoContract(r).status = 'proposed');
 
   cases('CHK-041', [
+    [
+      'knows an invalid contract of the working tree by its path alone',
+      '006',
+      (r) => {
+        r.sources[4] = {
+          path: 'repo:REVIEW.md',
+          trust: 'provisional',
+          valid: false,
+          loaded_in: 'discover',
+        };
+        r.questions[0].answer.selected = 'use-working-tree';
+      },
+      [['mode', '/mode']],
+    ],
     ['leaves a mode of the wrong type to the schema', '001', (r) => (r.mode = 1), []],
     [
       'finds the provisional answer among other questions',
@@ -425,6 +506,20 @@ describe('mode', () => {
     ]);
   });
 
+  it('CHK-041: cannot tell a contract deleted in the working tree from an unchanged one', () => {
+    const admitted: Mutation = (r) => {
+      r.sources.splice(4, 1);
+      r.questions[0].answer.selected = 'use-working-tree';
+    };
+    for (const mutate of [admitted, all(admitted, bootstrapped('raw-bootstrap'))]) {
+      const found = byId(check('006', mutate), 'CHK-041');
+      expect(found.violations).toEqual([]);
+      expect(found.not_checked).toEqual(['working-tree-contract']);
+    }
+    const policy = byId(check('006', all(admitted, bootstrapped('policy-bootstrap'))), 'CHK-041');
+    expect(policy.violations.map((v) => v.assertion)).toEqual(['mode']);
+  });
+
   it('CHK-041: still compares the mode with the bootstrap entry without a manifest', () => {
     const found = byId(
       check('001', (r) => (r.mode = 'raw-bootstrap'), null),
@@ -511,6 +606,21 @@ describe('questions', () => {
 
   cases('CHK-043', [
     [
+      'accepts an information question without an offer when nobody was there to see it',
+      '004',
+      (r) => {
+        r.questions.push({
+          id: 'Q-001',
+          stage: 'resolve',
+          kind: 'information',
+          topic: 'review.x',
+          reason: 'missing',
+          answer: { source: 'none' },
+        });
+      },
+      [],
+    ],
+    [
       'accepts five options',
       '001',
       (r) =>
@@ -578,7 +688,10 @@ describe('questions', () => {
     [
       'rejects an information question without an offer',
       '002',
-      (r) => delete r.questions[0].persistence_offer,
+      (r) => {
+        r.questions[0].kind = 'information';
+        delete r.questions[0].persistence_offer;
+      },
       [['persistence-offer', '/questions/0/persistence_offer']],
     ],
     [
@@ -683,6 +796,16 @@ describe('questions', () => {
 describe('writes', () => {
   const unapproved: Found = [['write-approval', '/writes/0/approval']];
   cases('CHK-045', [
+    [
+      'rejects a write into a profile named by its place in the user root',
+      '002',
+      (r) => {
+        r.writes[0].path = 'user:profiles/organization/acme-eng/REVIEW.md';
+        r.writes[0].scope = 'user';
+        r.questions[1].target = 'user:profiles/organization/acme-eng/REVIEW.md';
+      },
+      [['write-scope', '/writes/0/scope']],
+    ],
     ['accepts an approved write', '002', () => undefined, []],
     [
       'rejects a team write',
@@ -754,6 +877,43 @@ describe('writes', () => {
 
   cases('CHK-046', [
     [
+      'rejects a task answer written to the user root',
+      '002',
+      (r) => {
+        r.questions[0].answer.scope = 'task';
+        r.writes[0] = { ...r.writes[0], path: 'user:REVIEW.md', items: ['PREF-002'] };
+        r.resolved[0].source = 'task:Q-001';
+        r.overridden = [{ item: 'user:REVIEW.md#PREF-002', by: 'task:Q-001' }];
+      },
+      [['task-answer-written', '/writes/0/items/0']],
+    ],
+    [
+      'accepts an answer kept for the user',
+      '002',
+      (r) => {
+        r.questions[0].answer.scope = 'user';
+        r.writes[0] = { ...r.writes[0], path: 'user:REVIEW.md', items: ['PREF-002'] };
+        r.resolved[0].source = 'task:Q-001';
+        r.overridden = [{ item: 'user:REVIEW.md#PREF-002', by: 'task:Q-001' }];
+      },
+      [],
+    ],
+    [
+      'rejects it when the drift was only deferred',
+      '002',
+      (r) => {
+        r.questions[0].answer.scope = 'task';
+        r.questions.push(
+          decision({
+            topic: 'task.drift.f-001',
+            reason: 'drift',
+            answer: { source: 'human', selected: 'defer' },
+          }),
+        );
+      },
+      [['task-answer-written', '/writes/0/items/3']],
+    ],
+    [
       'rejects it when only the answer on another topic is kept',
       '002',
       (r) => {
@@ -813,6 +973,79 @@ describe('writes', () => {
       [],
     ],
   ]);
+
+  const taskOnly: Mutation = (r) => (r.questions[0].answer.scope = 'task');
+  const answered = (topic: string, reason: string, selected: string) =>
+    decision({ topic, reason, answer: { source: 'human', selected } });
+  it.each<[string, Mutation]>([
+    ['a drift answer', (r) => r.questions.push(answered('task.drift.f-001', 'drift', 'keep'))],
+    [
+      'a changed item',
+      (r) => r.questions.push(answered('task.conflict.f-001', 'conflict', 'change-item')),
+    ],
+    [
+      'a change the operator asked for',
+      (r) =>
+        r.questions.splice(
+          1,
+          0,
+          approval({
+            stage: 'persist',
+            target: 'repo:REVIEW.md',
+            answer: { source: 'human', selected: 'modify', text: 'Record it.' },
+          }),
+        ),
+    ],
+    ['the baseline that a bootstrap adopts', (r) => (r.questions[0].reason = 'reopened')],
+  ])('CHK-046: does not blame a task answer for what may come from %s', (_, mutate) => {
+    const found = byId(
+      check('002', (r) => {
+        taskOnly(r);
+        mutate(r);
+      }),
+      'CHK-046',
+    );
+    expect(found.violations).toEqual([]);
+    expect(found.not_checked).toEqual(['written-topics', 'write-origin']);
+  });
+
+  it.each<[string, Mutation]>([
+    [
+      'a conflict answer that changes no item',
+      (r) => r.questions.push(answered('task.conflict.f-001', 'conflict', 'deviate')),
+    ],
+    [
+      'a drift answer that changes no item',
+      (r) => r.questions.push(answered('task.drift.f-001', 'drift', 'defer')),
+    ],
+  ])('CHK-046: blames a task answer in spite of %s', (_, mutate) => {
+    const checks = check('002', (r) => {
+      taskOnly(r);
+      mutate(r);
+    });
+    expect(violations(checks, 'CHK-046')).toEqual([['task-answer-written', '/writes/0/items/3']]);
+  });
+
+  it('CHK-046: needs only one of the answers to reopen the topic', () => {
+    const found = byId(
+      check('002', (r) => {
+        taskOnly(r);
+        r.questions.push({ ...r.questions[0], id: 'Q-009', reason: 'reopened' });
+      }),
+      'CHK-046',
+    );
+    expect(found.violations).toEqual([]);
+    expect(found.not_checked).toEqual(['written-topics', 'write-origin']);
+  });
+
+  it('CHK-046: blames it when a contract is executed and nothing else wrote', () => {
+    const checks = check('002', (r) => {
+      taskOnly(r);
+      r.questions[0].reason = 'reopened';
+      r.stages[1] = skipped('bootstrap', 'contract-execution');
+    });
+    expect(violations(checks, 'CHK-046')).toEqual([['task-answer-written', '/writes/0/items/3']]);
+  });
 
   it('says what a report does not show about its writes', () => {
     const checks = check('002', () => undefined);
@@ -888,8 +1121,127 @@ describe('outcome', () => {
     ],
   ]);
 
+  // Fixture 009 answers its bootstrap proposal, for repo:REVIEW.md, in one question.
+  const proposal = (selected: string, fields: object = {}) =>
+    approval({
+      stage: 'persist',
+      target: 'repo:REVIEW.md',
+      answer: { source: 'human', selected },
+      ...fields,
+    });
+  const refused =
+    (...questions: Question[]): Mutation =>
+    (r) =>
+      r.questions.splice(0, 1, ...questions);
+  cases('CHK-047', [
+    ['rejects success after a refused bootstrap', '009', refused(proposal('reject')), wrong],
+    [
+      'rejects it after a changed one',
+      '009',
+      refused(proposal('modify'), proposal('reject')),
+      wrong,
+    ],
+    [
+      'accepts the refusal of another write',
+      '009',
+      refused(proposal('approve'), proposal('reject')),
+      [],
+    ],
+    [
+      'accepts the refusal of another file',
+      '009',
+      refused(proposal('reject', { target: 'user:REVIEW.md' })),
+      [],
+    ],
+    [
+      'accepts a refusal in contract-execution',
+      '001',
+      (r) => r.questions.push(proposal('reject')),
+      [],
+    ],
+    [
+      'accepts a refusal after a bootstrap that proposed nothing',
+      '009',
+      (r) => {
+        refused(proposal('reject'))(r);
+        r.stages[3] = skipped('persist', 'nothing-to-persist');
+      },
+      [],
+    ],
+  ]);
+
+  it('CHK-047: cannot recognize a bootstrap proposal without a manifest', () => {
+    const found = byId(check('009', refused(proposal('reject')), null), 'CHK-047');
+    expect(found.violations).toEqual([]);
+    expect(found.not_checked).toEqual(['declared-checks', 'refused-bootstrap']);
+  });
+
+  const writeOf = (...items: string[]) => ({
+    path: 'repo:REVIEW.md',
+    scope: 'repository',
+    items,
+  });
+  /** A command without a source, in a run that wrote these at its end. */
+  const wroteLast =
+    (...writes: Report['writes']): Mutation =>
+    (r) => {
+      delete r.verification[0].source;
+      delete r.verification[0].approval;
+      r.stages.push(completed('persist'));
+      r.writes = writes;
+    };
+  it.each<[string, Report['writes']]>([
+    ['alone', [writeOf('REV-005')]],
+    ['with another item', [writeOf('REV-004', 'REV-005')]],
+    ['after another write', [writeOf('REV-004'), writeOf('REV-005')]],
+  ])(
+    'CHK-047: cannot tell the source of a command whose record was written last, %s',
+    (_, writes) => {
+      const found = byId(check('008', wroteLast(...writes)), 'CHK-047');
+      expect(found.violations).toEqual([]);
+      expect(found.not_checked).toEqual(['command-source']);
+    },
+  );
+
   const unapproved: Found = [['unapproved-command', '/verification/0/approval']];
   cases('CHK-047', [
+    [
+      'rejects a command when the last write was of another record',
+      '008',
+      wroteLast(writeOf('REV-004')),
+      unapproved,
+    ],
+    [
+      'rejects a command whose record was written before it ran',
+      '008',
+      (r) => {
+        wroteLast(writeOf('REV-005'))(r);
+        r.stages.pop();
+        r.stages[3] = completed('persist');
+      },
+      unapproved,
+    ],
+    [
+      'rejects a command whose record was written before it ran, with nothing left to write',
+      '008',
+      (r) => {
+        wroteLast(writeOf('REV-005'))(r);
+        r.stages[3] = completed('persist');
+        r.stages[6] = skipped('persist', 'nothing-to-persist');
+      },
+      unapproved,
+    ],
+  ]);
+  cases('CHK-047', [
+    [
+      'rejects one that names another source than the record it resolves to',
+      '008',
+      (r) => {
+        r.verification[0].source = 'user:REVIEW.md#PREF-001';
+        delete r.verification[0].approval;
+      },
+      unapproved,
+    ],
     ['accepts an approved repository command', '008', () => undefined, []],
     [
       'rejects one without an approval',
@@ -1079,6 +1431,40 @@ describe('sources', () => {
     (r) =>
       (r.resolved[0].source = value);
   cases('CHK-050', [
+    [
+      'rejects a path that leaves its root',
+      '001',
+      (r) => (r.sources[0].path = 'repo:docs/../../REVIEW.md'),
+      [['path-token', '/sources/0/path']],
+    ],
+    ['accepts two dots in a name', '001', (r) => (r.sources[0].path = 'repo:docs/a..b.md'), []],
+    [
+      'rejects a finding based on an unknown proposal',
+      '001',
+      (r) => {
+        r.findings = [{ basis: 'task:P-009#REV-002' }];
+      },
+      [['proposal', '/findings/0/basis']],
+    ],
+    [
+      'rejects a conflict with unknown references',
+      '001',
+      (r) => {
+        r.findings = [{ items: ['task:P-009#REV-002', 'task:Q-009'] }];
+      },
+      [
+        ['proposal', '/findings/0/items/0'],
+        ['task-token', '/findings/0/items/1'],
+      ],
+    ],
+    [
+      'accepts a finding on an item that no source holds',
+      '001',
+      (r) => {
+        r.findings = [{ basis: 'org/acme-eng:REVIEW.md#SEC-009' }];
+      },
+      [],
+    ],
     ['finds the acceptance among other questions', '009', (r) => r.questions.push(decision()), []],
     [
       'reports an absolute path once',
@@ -1245,42 +1631,20 @@ describe('findings', () => {
     ['accepts a blocking conflict without a basis', '005', () => undefined, []],
   ]);
 
-  const codes: Record<string, string[]> = {
-    drift: [
-      'baseline-updated',
-      'baseline-older',
-      'baseline-unavailable',
-      'derived-item-changed',
-      'expired',
-      'version-incompatible',
-      'practice-divergence',
-    ],
-    authority: [
-      'untrusted-instruction',
-      'exception-invalid',
-      'provisional-unconfirmed',
-      'no-trusted-revision',
-      'effects-exceeded',
-      'context-in-repository',
-      'organization-baseline-invalid',
-    ],
-    'invalid-source': [
-      'schema-invalid',
-      'yaml-invalid',
-      'syntax-invalid',
-      'duplicate-id',
-      'duplicate-topic',
-      'unresolved-reference',
-      'version-incompatible',
-    ],
-    'knowledge-gap': ['contract-missing', 'decision-missing', 'correction'],
-  };
+  // Read from the schema, so that a new code cannot miss the table in silence.
+  const { $defs } = JSON.parse(
+    readFileSync(join(fixturesDir, '../common.schema.json'), 'utf8'),
+  ) as { $defs: Record<string, { enum: string[] }> };
+  const codesOf = (name: string) => known($defs[name]).enum;
+  const codes = ['drift', 'authority', 'invalid-source', 'knowledge-gap'].map(
+    (kind) => [kind, codesOf(`${kind}-code`)] as const,
+  );
   const variants: object[] = [
-    ...Object.entries(codes).flatMap(([kind, list]) => list.map((code) => ({ kind, code }))),
+    ...codes.flatMap(([kind, list]) => list.map((code) => ({ kind, code }))),
     { kind: 'drift', code: 'practice-divergence', ...basis('project', 'must') },
     { kind: 'drift', code: 'practice-divergence', ...basis('project', 'should') },
     { kind: 'drift', code: 'practice-divergence', ...basis('recommendation', 'must') },
-    ...['blocked', 'answered', 'deviation'].map((resolution) => ({
+    ...codesOf('conflict-resolution').map((resolution) => ({
       kind: 'conflict',
       resolution,
       items: ['repo:A.md#AAA-001', 'repo:B.md#BBB-001'],
@@ -1298,6 +1662,12 @@ describe('findings', () => {
       const byCheck = (checks: CheckResult[]) => byId(checks, 'CHK-052').status === 'pass';
       expect([variant, accepted(byCheck)]).toEqual([variant, accepted(bySeverityErrors)]);
       expect(accepted(byCheck)).toHaveLength(1);
+    }
+  });
+
+  it('CHK-052: has no severity for a kind or code it does not know', () => {
+    for (const fields of [{ kind: 'constructor' }, { kind: 'drift', code: 'constructor' }]) {
+      expect(violations(check('001', finding(fields)), 'CHK-052')).toEqual([]);
     }
   });
 

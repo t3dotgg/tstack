@@ -123,7 +123,7 @@ A run report is a claim that an agent makes about its own run. The checks say wh
 
 Without `--manifest` the report is still checked, except for what only the manifest can tell: the mode the run had to take, the checks it had to report and the effects the skill declares. The output names these under `not_checked`. A manifest that is broken, or that is of another skill or version than the report, stops the command, because a report judged by the wrong manifest would get a wrong answer.
 
-The file has to be JSON. YAML that is not JSON is a violation, and so is a key given twice.
+The file has to be JSON. YAML that is not JSON is a violation, and so is a key given twice. A report of another core version fails CHK-053, and no other check runs on it.
 
 ## Exit codes
 
@@ -163,16 +163,20 @@ Implemented only in part, and reported under `not_checked`: CHK-004, 005, 011, 0
 
 A run report does not show everything its checks would need. The parts below are reported under `not_checked` when they apply:
 
-| Check   | Under `not_checked`   | What the report does not show                                                                                  |
-| ------- | --------------------- | -------------------------------------------------------------------------------------------------------------- |
-| CHK-041 | `mode-table`          | Without `--manifest`: which contract is the skill's primary one.                                               |
-| CHK-045 | `items-shown`         | Which items the operator saw before approving a write. Only the text of the question says so.                  |
-| CHK-046 | `written-topics`      | The topic of a written item that resolves nothing in the report.                                               |
-| CHK-047 | `declared-checks`     | Without `--manifest`: which checks the skill declares.                                                         |
-| CHK-047 | `allow-repo-commands` | Whether a non-interactive run was allowed to run commands that come from the repository.                       |
-| CHK-048 | `declared-effects`    | Without `--manifest`: the effects the skill declares.                                                          |
-| CHK-050 | `free-text-paths`     | Whether text or a command argument holds an absolute path, which looks like other text, such as part of a URL. |
-| CHK-052 | `domain-severity`     | The severity of the skill's own findings, which its `SKILL.md` defines.                                        |
+| Check   | Under `not_checked`     | What the report does not show                                                                                                                                                    |
+| ------- | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| CHK-041 | `mode-table`            | Without `--manifest`: which contract is the skill's primary one.                                                                                                                 |
+| CHK-041 | `working-tree-contract` | The operator chose the content of the working tree, and the report lists no contract from it. So the contract is either unchanged or deleted there, and each gives another mode. |
+| CHK-045 | `items-shown`           | Which items the operator saw before approving a write. Only the text of the question says so.                                                                                    |
+| CHK-046 | `written-topics`        | The topic of a written item that is neither in `resolved` nor in `overridden`.                                                                                                   |
+| CHK-046 | `write-origin`          | What produced a written item, when an answer for this task only and something else can both have done so.                                                                        |
+| CHK-047 | `declared-checks`       | Without `--manifest`: which checks the skill declares, and which record a command without a `source` came from.                                                                  |
+| CHK-047 | `refused-bootstrap`     | Without `--manifest`: whether a refused write was the proposed contract, which ends the run.                                                                                     |
+| CHK-047 | `command-source`        | Where a command came from, when the run wrote the record that holds it at its end.                                                                                               |
+| CHK-047 | `allow-repo-commands`   | Whether a non-interactive run was allowed to run commands that come from the repository.                                                                                         |
+| CHK-048 | `declared-effects`      | Without `--manifest`: the effects the skill declares.                                                                                                                            |
+| CHK-050 | `free-text-paths`       | Whether text or a command argument holds an absolute path, which looks like other text, such as part of a URL.                                                                   |
+| CHK-052 | `domain-severity`       | The severity of the skill's own findings, which its `SKILL.md` defines.                                                                                                          |
 
 One case is accepted without proof: an interactive run may say it was `cancelled` although no stage was skipped for it, because an operator who stops the run in its last stages leaves no other trace.
 
@@ -184,7 +188,8 @@ Some rules of the core have no check yet, so a file that breaks one of them pass
 - a `superseded_by` that names a record which is only proposed;
 - a `{{placeholder}}` in front matter;
 - the `supersedes`, `superseded_by` and `derived_from` of a decision record in a file of its own;
-- in a run report: an answer that is not one of the options, two questions or two findings with the same `id`, an entry for a check that the manifest does not declare, a missing entry for a check that is not required, and a stage that ran after the operator ended the run.
+- in a run report: an answer that is not one of the options, two questions or two findings with the same `id`, an entry for a check that the manifest does not declare, a missing entry for a check that is not required, and a stage that ran after the operator ended the run;
+- also in a run report: an answer kept for the user but written to the repository, a repository command that the operator repeated as an answer for this task and that ran without an approval, an `assumed` answer in an interactive run, an `assumed` answer to a conflict, and an item from a working tree whose content the operator did not accept.
 
 The behaviour of a skill when it runs is not tested by anything here. The repository's checks on itself, such as CHK-064 (the rules for its ADRs), are not part of this command: an ADR is validated here as a decision record and nothing more.
 

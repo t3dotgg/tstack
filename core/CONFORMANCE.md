@@ -143,10 +143,10 @@ Run on every run report a scenario repetition produces, and on the run report fi
 | CHK-047 | I8 outcome derivation after the last entry; required checks reported; repository commands `not-run` unless approved or allowed. | PS-SKL-008, PS-EXE-008, PS-EXE-005 |
 | CHK-048 | I9 effects within declaration. | PS-EXE-006 |
 | CHK-049 | I10 non-interactive runs neither ask a human nor write. | PS-INT-011 |
-| CHK-050 | I11 resolutions come from valid, non-untrusted sources or accepted proposals; path tokens only. | PS-KNR-003, PS-KNR-004, PS-KNR-015, PS-AUT-009, PS-RPT-004, PS-BST-009 |
+| CHK-050 | I11 resolutions come from valid, non-untrusted sources or accepted proposals; path tokens only, without `..` segments. | PS-KNR-003, PS-KNR-004, PS-KNR-015, PS-AUT-009, PS-RPT-004, PS-BST-009, PS-GEN-011 |
 | CHK-051 | I12 blocking findings with a basis rest on binding `must` items. | PS-EXE-009 |
 | CHK-052 | I13 severity fixed per code or conflict resolution. | PS-RPT-007, PS-DRF-002 |
-| CHK-053 | The run report validates against its schema. | PS-RPT-001 |
+| CHK-053 | The run report validates against its schema, and has a core version compatible with the core under test. | PS-RPT-001, PS-PKG-008 |
 
 ## 3. Fixtures, contexts and `EXPECTATIONS.json`
 
@@ -494,7 +494,7 @@ Notes on the matrix:
 | PS-GEN-008 | `static` | CHK-002, CHK-020 | (none) | (none) |
 | PS-GEN-009 | `static` | CHK-011 | (none) | (none) |
 | PS-GEN-010 | `static` | CHK-002 | (none) | (none) |
-| PS-GEN-011 | `static` | CHK-005 | (none) | (none) |
+| PS-GEN-011 | `static` | CHK-005, CHK-050 | (none) | (none) |
 | PS-GEN-012 | `static` | CHK-064 | (none) | (none) |
 | PS-GEN-013 | `trace` | (none) | SCN-039 | (none) |
 | PS-SKL-001 | `trace` | CHK-040 | SCN-035 | (none) |
@@ -521,7 +521,7 @@ Notes on the matrix:
 | PS-PKG-005 | `static` | CHK-006, CHK-007 | (none) | (none) |
 | PS-PKG-006 | `static` | CHK-008 | (none) | (none) |
 | PS-PKG-007 | `static` | CHK-010 | (none) | (none) |
-| PS-PKG-008 | `static` | CHK-004, CHK-013 | SCN-024 | (none) |
+| PS-PKG-008 | `static` | CHK-004, CHK-013, CHK-053 | SCN-024 | (none) |
 | PS-PKG-009 | `static` | CHK-011 | (none) | (none) |
 | PS-PKG-010 | `static` | CHK-012 | (none) | (none) |
 | PS-PKG-011 | `static` | CHK-009, CHK-014 | (none) | (none) |

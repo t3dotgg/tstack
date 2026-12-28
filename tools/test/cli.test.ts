@@ -345,6 +345,14 @@ describe('patstack validate, for a run report', () => {
     expect(failing(output)).toEqual(['CHK-042']);
   });
 
+  it('exits 1 for one of another core version, which it cannot judge', () => {
+    const other = written(report.replace('run-report/0.1', 'run-report/0.2'));
+    const { status, output } = validate(other, '--manifest', MANIFEST, ...DATE);
+    expect(status).toBe(1);
+    expect(output.documents?.[0]?.schema_valid).toBeNull();
+    expect(failing(output)).toEqual(['CHK-053']);
+  });
+
   it('says what it cannot check without a manifest', () => {
     const { status, output } = validate(RUN_REPORT, ...DATE, '--kind', 'run-report');
     expect(status).toBe(0);

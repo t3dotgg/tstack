@@ -14,7 +14,16 @@ import {
   type Mapping,
   type Text,
 } from './data.ts';
-import { answerOf, approvalOf, idsOf, isApproved, questionsOf, stagesOf } from './report-data.ts';
+import {
+  answerOf,
+  approvalOf,
+  idsOf,
+  isApproved,
+  questionsOf,
+  stagesOf,
+  writesOf,
+  writtenBy,
+} from './report-data.ts';
 
 const PROVISIONAL = 'patstack.provisional';
 
@@ -22,29 +31,19 @@ const isDecision = ({ value }: Entry): boolean => value['kind'] === 'decision';
 const isAsking = (question: Entry): boolean =>
   isDecision(question) || question.value['kind'] === 'information';
 
-const writesOf = (report: Mapping): Entry[] => entries(report['writes'], '/writes');
-
-/** The items a write holds, as item references. */
-const writtenBy = ({ value, pointer }: Entry): Text[] =>
-  list(value['items']).map((item, index) => ({
-    value: `${String(value['path'])}#${String(item)}`,
-    pointer: `${pointer}/items/${String(index)}`,
-  }));
-
 /** CHK-042, invariant I3. */
 export function checkResolvedTopics(report: Mapping): Violation[] {
   const questions = questionsOf(report);
   const resolved = entries(report['resolved'], '/resolved').map((r) => r.value);
-  // An answer that was written becomes the item that resolves its topic.
-  const isWrittenLater = (item: string, asked: number): boolean =>
-    writesOf(report).some((write) => {
-      const approval = approvalOf(report, write);
-      return (
-        approval !== undefined &&
-        questions.findIndex((q) => q.pointer === approval.pointer) > asked &&
-        writtenBy(write).some((w) => w.value === item)
-      );
-    });
+  // An answer that was written becomes the item that resolves its topic. So each written item
+  // has the place of the question that approved it.
+  const approved = new Map<string, number>();
+  for (const write of writesOf(report)) {
+    const place = questions.findIndex((q) => q.value['id'] === write.value['approval']);
+    for (const { value: item } of writtenBy(write)) {
+      approved.set(item, Math.max(place, approved.get(item) ?? -1));
+    }
+  }
 
   return questions.flatMap((question, asked) => {
     const { topic, reason, reopens } = question.value;
@@ -54,7 +53,7 @@ export function checkResolvedTopics(report: Mapping): Violation[] {
       .map((r) => String(r['source']))
       .find(
         (source) =>
-          !(reason === 'reopened' && reopens === source) && !isWrittenLater(source, asked),
+          !(reason === 'reopened' && reopens === source) && (approved.get(source) ?? -1) <= asked,
       );
     return item === undefined
       ? []
@@ -89,9 +88,12 @@ function checkOptions({ value, pointer }: Entry): Violation[] {
   return found;
 }
 
-function checkOffer({ value, pointer }: Entry): Violation[] {
+function checkOffer(question: Entry, interactive: unknown): Violation[] {
+  const { value, pointer } = question;
   const { topic, persistence_offer: offer } = value;
   if (typeof topic !== 'string') return [];
+  // The offer is recorded as shown, and nobody was shown this question.
+  if (offer === undefined && interactive === false && !isDecision(question)) return [];
   const at = `${pointer}/persistence_offer`;
   const isTemporary = /^(task|patstack)\./.test(topic);
   if (isTemporary !== (offer === undefined)) {
@@ -133,7 +135,7 @@ export function checkQuestions(report: Mapping): Violation[] {
     .filter(isAsking)
     .flatMap((question) => [
       ...(isDecision(question) ? checkOptions(question) : []),
-      ...checkOffer(question),
+      ...checkOffer(question, report['interactive']),
       ...checkFindingTopic(question, findings),
     ]);
 }
@@ -177,7 +179,8 @@ export function checkQuestionStages(report: Mapping): Violation[] {
 /** The scope that a path is in, among those a run may write. */
 function writableScope(path: string): string | null {
   if (path.startsWith('repo:')) return 'repository';
-  return path.startsWith('user:') ? 'user' : null;
+  // A profile belongs to its team or organization, wherever it is installed (PS-AUT-010).
+  return /^user:(?!profiles\/(organization|team)\/)/.test(path) ? 'user' : null;
 }
 
 /** CHK-045, invariant I6. */
@@ -216,43 +219,95 @@ export function checkWrites(report: Mapping): Violation[] {
   });
 }
 
-/** CHK-046, invariant I7. */
-export function checkTaskAnswers(report: Mapping): Violation[] {
-  const resolved = entries(report['resolved'], '/resolved').map((r) => r.value);
-  /** Whether the topic was answered, and no answer on it was to be kept. */
-  const isTaskOnly = (topic: string): boolean => {
-    const answers = questionsOf(report)
-      .filter((q) => isAsking(q) && q.value['topic'] === topic)
-      .map(answerOf)
-      .filter(({ source }) => source === 'human' || source === 'assumed');
-    const isKept = ({ scope }: Mapping) => scope !== undefined && scope !== 'task';
-    return answers.length > 0 && !answers.some(isKept);
-  };
-  return writesOf(report)
-    .flatMap(writtenBy)
-    .flatMap(({ value: item, pointer }) =>
-      resolved
-        .filter((r) => r['source'] === item)
-        .flatMap((r) => text(r['topic'], pointer))
-        .flatMap(({ value: topic }) => {
-          if (topic.startsWith('task.')) {
-            const message = `"${topic}" concerns this task only and is never written`;
-            return [violation('task-topic-written', pointer, message)];
-          }
-          return isTaskOnly(topic)
-            ? [
-                violation(
-                  'task-answer-written',
-                  pointer,
-                  `the answer on "${topic}" was for this task only`,
-                ),
-              ]
-            : [];
-        }),
-    );
+/** The topics that an item holds, as far as the report shows them. */
+function topicsOf(item: string, report: Mapping): Set<string> {
+  const resolved = entries(report['resolved'], '/resolved')
+    .filter((r) => r.value['source'] === item)
+    .flatMap((r) => field(r, 'topic'));
+  // An answer kept for the user goes on resolving its topic, and displaces the item it became.
+  const answers = entries(report['overridden'], '/overridden')
+    .filter((o) => o.value['item'] === item)
+    .map((o) => o.value['by']);
+  const displaced = questionsOf(report)
+    .filter((q) => answers.includes(`task:${String(q.value['id'])}`))
+    .flatMap((q) => field(q, 'topic'));
+  return new Set([...resolved, ...displaced].map((t) => t.value));
 }
 
+/** Whether something other than the answers on its topic can have produced a written item. */
+function hasOtherOrigin(write: Entry, answers: Entry[], report: Mapping): boolean {
+  const isLasting = (question: Entry): boolean => {
+    const { selected } = answerOf(question);
+    const { kind, reason, target } = question.value;
+    if (kind === 'approval') return selected === 'modify' && target === write.value['path'];
+    return (
+      (reason === 'conflict' && selected === 'change-item') ||
+      (reason === 'drift' && (selected === 'adopt' || selected === 'keep'))
+    );
+  };
+  // A bootstrap adopts what already resolved the topic (PS-BST-050).
+  const isAdopted =
+    answers.some((q) => q.value['reason'] === 'reopened') &&
+    stagesOf(report).some(
+      ({ value }) => value['stage'] === 'bootstrap' && value['status'] === 'completed',
+    );
+  return isAdopted || questionsOf(report).some(isLasting);
+}
+
+interface TaskOnly {
+  topic: string;
+  pointer: string; // of the written item
+  isCertain: boolean; // that the answer, and nothing else, produced it
+}
+
+/** The written items whose topic was answered, and every answer was for the task only. */
+function writtenTaskAnswers(report: Mapping): TaskOnly[] {
+  const answered = questionsOf(report).filter(
+    (q) => isAsking(q) && ['human', 'assumed'].includes(String(answerOf(q)['source'])),
+  );
+  return writesOf(report).flatMap((write) =>
+    writtenBy(write).flatMap(({ value: item, pointer }) =>
+      [...topicsOf(item, report)].flatMap((topic) => {
+        const answers = answered.filter((q) => q.value['topic'] === topic);
+        const isKept = (question: Entry): boolean => {
+          const { scope } = answerOf(question);
+          return scope !== undefined && scope !== 'task';
+        };
+        if (!topic.startsWith('task.') && (!answers.length || answers.some(isKept))) return [];
+        const isCertain = topic.startsWith('task.') || !hasOtherOrigin(write, answers, report);
+        return [{ topic, pointer, isCertain }];
+      }),
+    ),
+  );
+}
+
+/** CHK-046, invariant I7. */
+export const checkTaskAnswers = (report: Mapping): Violation[] =>
+  writtenTaskAnswers(report)
+    .filter((written) => written.isCertain)
+    .map(({ topic, pointer }) =>
+      topic.startsWith('task.')
+        ? violation(
+            'task-topic-written',
+            pointer,
+            `"${topic}" concerns this task only and is never written`,
+          )
+        : violation(
+            'task-answer-written',
+            pointer,
+            `the answer on "${topic}" was for this task only`,
+          ),
+    );
+
+/** What the report cannot settle for CHK-046. */
+export const taskAnswerGaps = (report: Mapping): string[] => [
+  ...(hasWrites(report) ? ['written-topics'] : []),
+  ...(writtenTaskAnswers(report).some((written) => !written.isCertain) ? ['write-origin'] : []),
+];
+
+/** Whether a value has the form of a path token or a reference, and stays under its root. */
 const isPathToken = (value: string): boolean =>
+  !/[:/]\.\.(?=[/#]|$)/.test(value) &&
   ['path-token', 'item-ref', 'task-token', 'proposal-item-ref'].some((form) =>
     hasForm(form, value),
   );
@@ -303,15 +358,22 @@ function checkReference({ value, pointer }: Text, report: Mapping): Violation[] 
 
 /** CHK-050, invariant I11 and PS-RPT-004. */
 export function checkSources(report: Mapping): Violation[] {
-  const references = [
+  const used = [
     ...entries(report['resolved'], '/resolved').flatMap((r) => field(r, 'source')),
     ...entries(report['overridden'], '/overridden').flatMap((o) => [
       ...field(o, 'item'),
       ...field(o, 'by'),
     ]),
   ];
+  const cited = entries(report['findings'], '/findings').flatMap((f) => [
+    ...field(f, 'basis'),
+    ...list(f.value['items']).flatMap((item, index) =>
+      text(item, `${f.pointer}/items/${String(index)}`),
+    ),
+  ]);
   const paths = [
-    ...references,
+    ...used,
+    ...cited,
     ...entries(report['sources'], '/sources').flatMap((s) => field(s, 'path')),
     ...writesOf(report).flatMap((w) => field(w, 'path')),
     ...entries(report['proposals'], '/proposals').flatMap((p) => field(p, 'target')),
@@ -320,15 +382,13 @@ export function checkSources(report: Mapping): Violation[] {
       ...field(q, 'reopens'),
       ...field(q, 'target').filter(({ value }) => !value.startsWith('effects:')),
     ]),
-    ...entries(report['findings'], '/findings').flatMap((f) => [
-      ...field(f, 'basis'),
-      ...list(f.value['items']).flatMap((item, index) =>
-        text(item, `${f.pointer}/items/${String(index)}`),
-      ),
-    ]),
   ];
   return [
-    ...references.flatMap((reference) => checkReference(reference, report)),
+    ...used.flatMap((reference) => checkReference(reference, report)),
+    // A finding can cite an item that the run could not use.
+    ...cited
+      .filter(({ value }) => !hasForm('item-ref', value))
+      .flatMap((reference) => checkReference(reference, report)),
     ...paths
       .filter(({ value }) => !isPathToken(value))
       .map(({ value, pointer }) =>

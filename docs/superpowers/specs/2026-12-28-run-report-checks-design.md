@@ -22,25 +22,25 @@ Each check looks at the data itself and never relies on the schema having passed
 
 | Check | Asserted | Reported as not checked |
 |---|---|---|
-| CHK-040 | The stage sequence; each skip reason belongs to its stage and to the situation it names; every entry between a `blocked` or `failed` entry and `validate` is `skipped` with `upstream-blocked`; every blocked action names a finding of the report | |
-| CHK-041 | `mode` follows the mode table; `bootstrap` is skipped, and for the right reason, exactly when the table says so | Without a manifest: `mode-table` |
+| CHK-040 | The stage sequence; each skip reason belongs to its stage and to the situation it names; every entry between a `blocked` or `failed` entry and `validate` is `skipped` with `upstream-blocked`; a `deferred` entry has a final `persist` after it, unless the run stopped early; every blocked action names a finding of the report | |
+| CHK-041 | `mode` follows the mode table; `bootstrap` is skipped, and for the right reason, exactly when the table says so | Without a manifest: `mode-table`. When the operator admitted the working tree and the report lists no contract from it: `working-tree-contract`, because the contract is either unchanged or deleted there |
 | CHK-042 | No question on a topic that an item resolves, with the two exceptions of I3 | |
 | CHK-043 | Options, recommendation, rationale and persistence offer; topics of conflict and drift questions | |
 | CHK-044 | Stage of each question by kind and target; one provisional question | |
 | CHK-045 | Every write has an allowed scope that agrees with its path, a `persist` entry that ran, and an approval of that file, given by a human in this report; no excluded item is written | `items-shown`: which items a question showed is only in its prompt text |
-| CHK-046 | No written item resolves a `task.` topic, or a topic whose answers were all kept at `task` scope | `written-topics`: a write lists item ids, so a topic that is absent from `resolved` cannot be traced |
-| CHK-047 | The outcome; every required check has an entry with the declared `required` flag; a repository command ran only with an approval of that argv | Without a manifest: `declared-checks`. For a repository command run without approval in a non-interactive run: `allow-repo-commands`, a setting the report does not record |
+| CHK-046 | No written item resolves a `task.` topic, or a topic whose answers were all kept at `task` scope | `written-topics`: a write lists item ids, so a topic that is absent from `resolved` and `overridden` cannot be traced. `write-origin`: a drift or conflict answer, a changed approval or a reopened topic can also have produced the item |
+| CHK-047 | The outcome, which is `cancelled` when the bootstrap proposal was refused; every required check has an entry with the declared `required` flag; a repository command ran only with an approval of that argv | Without a manifest: `declared-checks`, and in a bootstrap mode `refused-bootstrap`. For a repository command in a non-interactive run: `allow-repo-commands`, a setting the report does not record. For a command without a source whose record the final `persist` wrote: `command-source` |
 | CHK-048 | `observed` is within `declared`, or within an escalation that a human approved in this report; `declared` is what the manifest declares | Without a manifest: `declared-effects` |
 | CHK-049 | A non-interactive run has no human answer and no write | |
-| CHK-050 | Every item reference in `resolved` and `overridden` has a valid source that is not `untrusted`; every proposal reference has a proposal accepted `task-only` or assumed; every task token exists; no path field holds anything but a token | `free-text-paths`: absolute paths in prose cannot be told from other text such as URL paths |
+| CHK-050 | Every item reference in `resolved` and `overridden` has a valid source that is not `untrusted`; every proposal reference has a proposal accepted `task-only` or assumed; every task token exists; the proposals and task tokens that a finding cites exist too; no path field holds anything but a token, or a token with a `..` segment | `free-text-paths`: absolute paths in prose cannot be told from other text such as URL paths |
 | CHK-051 | A `blocking` finding with a basis rests on a binding `must` item; a `blocking` domain finding has a basis | |
 | CHK-052 | The severity table of RUN-REPORT section 6 | `domain-severity`: owned by the skill's `SKILL.md` |
-| CHK-053 | The schema | |
+| CHK-053 | The schema, and the core version: nothing else would say that no check judged a report of another version | |
 
 Three choices need a reason:
 
 - **`cancelled` is accepted without proof in one case.** An operator who ends the run during `execute` or `validate` leaves no entry skipped with `cancelled`, so the report cannot show it. The check rejects `cancelled` only for a non-interactive run, where no operator answers (SKILL-CONTRACT section 6.2), and requires it as soon as an entry was skipped with `cancelled`.
-- **A command's source is taken from `resolved` when the verification entry leaves it out** and the manifest names the check's `command_topic`. Otherwise leaving out one field would hide an unapproved repository command.
+- **A command's source is taken from `resolved`, whatever the verification entry says**, when the manifest names the check's `command_topic` and the topic resolves to a repository item. Otherwise leaving out one field, or naming another source, would hide an unapproved repository command.
 - **The severity table is written in the code** and tested against the schema for every kind, code and severity, so the two cannot drift apart in silence.
 
 ## Structure
