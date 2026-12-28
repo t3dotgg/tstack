@@ -692,11 +692,11 @@ The specification-only phase (ADR-0003, approved) is over, and the shared runtim
 - the machine schema of `scenarios.yaml`, which ships with the harness (ADR-0018);
 - executable scenario fixtures, which move to `conformance/` in a later phase (ADR-0004).
 
-Since `tools/` exists, CHK-067 applies.
+Since `tools/` exists, CHK-067 applies. For the validator, `tools/test/cli.test.ts` performs it: it asserts that the command answers in JSON, exits `0`, `1` or `2`, and requires the evaluation date.
 
 The tools are written in TypeScript on Node LTS, and work on the reference skills of INTENT Phase 3 waits for the resolver as well as the rest of the validator (ADR-0005, approved).
 
-The consequence is stated once, here, and cited elsewhere: **no skill can claim conformance to core 0.1 until both a validator and a harness exist** (PS-CNF-001). No harness exists, and the validator does not implement every check that a claim needs. Fixtures are verified as section 3.5 describes, which supports review of the schemas but no claim. Core operations in 0.x may use any conforming validator the operator supplies (section 3.3; [EXECUTION-PRINCIPLES](EXECUTION-PRINCIPLES.md) section 3).
+The consequence is stated once, here, and cited elsewhere: **no skill can claim conformance to core 0.1 until both a validator and a harness exist** (PS-CNF-001). No harness exists, and the validator does not implement every check that a claim needs. Fixtures are verified as section 3.5 describes, which supports review of the schemas but no claim. `patstack validate` gives no result for the run report fixtures, so it is not yet a conforming validator in the sense of section 3.3. Core operations in 0.x may use any conforming validator the operator supplies (section 3.3; [EXECUTION-PRINCIPLES](EXECUTION-PRINCIPLES.md) section 3).
 
 ## 12. Self-checks on this repository
 

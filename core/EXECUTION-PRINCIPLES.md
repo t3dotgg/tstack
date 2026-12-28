@@ -12,7 +12,7 @@
 
 ## Scope
 
-This document owns: the mechanism preference order; the determinism map; the closed list of core reads; the command rule; effects classes and escalation; the rule that `execute` uses only resolved knowledge; verification status and evidence; the rule for when a finding may be `blocking`; success claims; secrets; conventions for future Pat Stack tools.
+This document owns: the mechanism preference order; the determinism map; the closed list of core reads; the command rule; effects classes and escalation; the rule that `execute` uses only resolved knowledge; verification status and evidence; the rule for when a finding may be `blocking`; success claims; secrets; conventions for Pat Stack tools.
 
 It references and never restates: approvals, sensitive operations and the host permission ceiling ([AUTHORITY](AUTHORITY.md), PS-AUT-011, PS-AUT-012, PS-AUT-013, PS-AUT-016); question structure and rendering ([INTERACTION-PROTOCOL](INTERACTION-PROTOCOL.md)); stages, stage statuses and the outcome rule ([SKILL-CONTRACT](SKILL-CONTRACT.md), PS-SKL-001, PS-SKL-008, PS-SKL-012); run report fields and invariants ([RUN-REPORT](RUN-REPORT.md)); the run context ([KNOWLEDGE-RESOLUTION](KNOWLEDGE-RESOLUTION.md) section 1, PS-KNR-013); manifest fields ([SKILL-PACKAGE](SKILL-PACKAGE.md)); finding codes owned elsewhere ([GOVERNANCE-DRIFT](GOVERNANCE-DRIFT.md), [AUTHORITY](AUTHORITY.md), [KNOWLEDGE-RESOLUTION](KNOWLEDGE-RESOLUTION.md)).
 
@@ -192,13 +192,13 @@ This is the only place Pat Stack states rules about secrets; other documents cit
 - Evidence excerpts, argv in verification entries and finding summaries are redacted the same way before the run report is assembled.
 - The secret-pattern scan of documents (CHK-033) is an aid that reports likely secrets as warnings; passing it is not proof of absence.
 
-## 13. Conventions for future Pat Stack tools
+## 13. Conventions for Pat Stack tools
 
 `tools/` holds the first Pat Stack tool, a document validator, written in TypeScript (ADR-0005, approved). The resolver and the drift detector do not exist yet. These conventions bind every Pat Stack tool whatever its language, so that their results are evidence a run report can cite.
 
 **PS-EXE-011** [static] A Pat Stack tool MUST emit its result as JSON, MUST exit with `0` (no violations), `1` (violations) or `2` (usage or internal error), and MUST take the evaluation date as an input.
 
-Further properties of a Pat Stack tool, which follow from the requirements cited: it reads its inputs from files and arguments, and never from the network; it reads the date only from its evaluation date input, never from the clock (PS-KNR-007); it reports paths as path tokens (PS-RPT-004); it produces the same result for the same inputs. CHK-067 is the static check of these conventions; the validator does not run it.
+Further properties of a Pat Stack tool, which follow from the requirements cited: it reads its inputs from files and arguments, and never from the network; it reads the date only from its evaluation date input, never from the clock (PS-KNR-007); it gives the path token of every file under a root it was given, which is what a run report cites (PS-RPT-004), and it may also repeat a path as the caller typed it, which a run report never copies; it produces the same result for the same inputs. CHK-067 is the static check of these conventions; the validator does not run it.
 
 The core operations (schema validation, resolution, drift detection, compatibility) are the job of Pat Stack tools, written once and shared. A skill that ships its own version fragments the very determinism the core exists to provide: two skills would validate the same document differently.
 

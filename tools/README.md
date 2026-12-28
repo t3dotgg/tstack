@@ -85,20 +85,23 @@ It exits with code 1 and prints:
 The output is always JSON on standard output, errors included.
 
 - `status` is `pass`, `fail` or `not-applicable`.
-- `schema_valid` says whether the data could be read and matches its schema. It is `null` for a file written for another core version, which this version's schema cannot judge.
+- `schema_valid` says whether the data could be read and matches its schema. It is `null` for a file written for another core version, which this version's schema cannot judge, or `false` when such a file also breaks the YAML subset.
 - `source` is the file's place under a root, such as `repo:REVIEW.md`, or `null`.
 - `not_checked` lists the parts of a check that could not be run.
+- A violation whose `assertion` is `schema` is one that `schema_valid` already reports. A check that fails for nothing else is left out of a fixture's `failed_checks` ([CONFORMANCE section 3.3](../core/CONFORMANCE.md#33-expectationsjson)).
 - `not_implemented` lists the checks that would apply to these files but do not exist yet.
 - `summary.failed` counts the files with at least one failing check.
 
 ## Options
 
-| Option                         | Meaning                                                                                                                                                                                                                                                                                          |
-| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--evaluation-date YYYY-MM-DD` | Required. The date on which expiry is judged. The tool never reads the clock, so the same command gives the same result on any day.                                                                                                                                                              |
-| `--kind <kind>`                | One of the four kinds. Normally a file says what it is in its `patstack:` tag; use this for a file too broken to say. It applies to every file of the command.                                                                                                                                   |
-| `--repo-root <dir>`            | The repository the files belong to. Enables the checks of where a file sits and what it is called.                                                                                                                                                                                               |
-| `--user-root <dir>`            | The directory holding a user's own contracts and the installed `profiles/organization/<id>/` and `profiles/team/<id>/` baselines. Enables the location checks there, and the check that a repository contract does not copy a mandatory organization rule. It must not be inside the repository. |
+| Option                         | Meaning                                                                                                                                                                                                                                                                                                                            |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--evaluation-date YYYY-MM-DD` | Required. The date on which expiry is judged. The tool never reads the clock, so the same command gives the same result on any day.                                                                                                                                                                                                |
+| `--kind <kind>`                | One of the four kinds. Normally a file says what it is in its `patstack:` tag; use this for a file too broken to say. It applies to every file of the command.                                                                                                                                                                     |
+| `--repo-root <dir>`            | The repository the files belong to. Enables the checks of where a file sits and what it is called.                                                                                                                                                                                                                                 |
+| `--user-root <dir>`            | The directory holding a user's own contracts and the installed `profiles/organization/<id>/` and `profiles/team/<id>/` baselines. Enables the location checks there, and the check that a repository contract does not copy a mandatory organization rule. When `--repo-root` is also given, it must not be inside the repository. |
+
+An option cannot be given twice.
 
 Only files are accepted, never directories: finding documents is not something this tool does yet.
 
@@ -141,7 +144,16 @@ Not implemented:
 | CHK-001, 003, 007, 008, 010, 012, 015 | A skill package as a whole.                      |
 | CHK-040 to CHK-053                    | Run reports, which are not supported at all yet. |
 
-Implemented only in part, and reported under `not_checked`: CHK-004, 005, 011, 014 and 016 need the rest of the skill package, and CHK-021 needs a root to judge a filename and placement. CHK-030 reports `not-applicable` without `--user-root`, when no organization baseline is installed under it, and for a user's own contract. CHK-032 reports `not-applicable` for a baseline that is not in a profile directory under `--user-root`.
+Implemented only in part, and reported under `not_checked`: CHK-004, 005, 011, 014 and 016 need the rest of the skill package, and CHK-021 needs a root to judge a filename and placement. CHK-030 compares rules and `derived_from` references with the `must` items of the organization baselines, but does not check that a `derived_from.ref` resolves to an installed item (`derived-from-resolution`). It reports `not-applicable` without `--user-root`, when no organization baseline is installed under it, for a contract in the user root or in a profile, and for a contract without front matter or of another core version. CHK-032 reports `not-applicable` for a baseline that is not in a profile directory under `--user-root`.
+
+Some rules of the core have no check yet, so a file that breaks one of them passes in silence:
+
+- a date that no calendar has, such as `2027-02-30`;
+- two entries of `baselines[]` with the same `source`, of a manifest's `contracts[]` with the same `contract`, or of its `tools[]` with the same `id` (the schema refuses only entries that are identical);
+- a `patstack:` tag inside a record embedded in a contract or baseline;
+- a `superseded_by` that names a record which is only proposed;
+- a `{{placeholder}}` in front matter;
+- the `supersedes`, `superseded_by` and `derived_from` of a decision record in a file of its own.
 
 The behaviour of a skill when it runs is not tested by anything here. The repository's checks on itself, such as CHK-064 (the rules for its ADRs), are not part of this command: an ADR is validated here as a decision record and nothing more.
 

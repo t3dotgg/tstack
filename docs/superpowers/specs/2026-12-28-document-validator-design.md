@@ -19,11 +19,11 @@ Checks that need a whole skill package (CHK-001, 003, 007, 008, 010, 012, 015) a
 
 | Subject | Checks |
 |---|---|
-| Skill manifest | CHK-002, 004\*, 005\*, 006, 009, 011, 014\*, 016\* |
-| Contract, baseline | CHK-013, 019, 020, 021, 022, 023, 024, 025, 026, 027, 028, 030, 032, 034 |
+| Skill manifest | CHK-002, 004\*, 005\*, 006, 009, 011\*, 014\*, 016\* |
+| Contract, baseline | CHK-013, 019, 020, 021, 022, 023, 024, 025, 026, 027, 028, 030\*, 032, 034 |
 | Decision record, standalone or ADR front matter | CHK-013, 025, 027 |
 
-\* Partly: the parts that need the rest of the package are reported as not checked. These are the carried core block (004), whether paths exist and anchors resolve (005), the topics of the template's records (014) and the content of `steps` sections (016).
+\* Partly: the parts left out are reported as not checked. These are the carried core block (004), whether paths exist and anchors resolve (005), the other files of the package (011), the topics of the template's records (014), the content of `steps` sections (016) and whether `derived_from.ref` resolves (030).
 
 Left out, and named in every result so the gap is visible:
 
@@ -78,7 +78,7 @@ JSON on standard output, always, including for errors.
 
 - `status` is `pass`, `fail` or `not-applicable`.
 - Exit code `0` means no violations, `1` means violations, and `2` means a usage or internal error. For `2` the output is `{"tool", "error": {"code", "message"}}`.
-- A document written for an incompatible core version fails its version check (CHK-013, or CHK-004 for a manifest) and nothing else. `schema_valid` is `null`, because judging it against the wrong schema would call it malformed when it is only newer or older (PS-KNR-019).
+- A document written for an incompatible core version fails its version check (CHK-013, or CHK-004 for a manifest) and nothing else. `schema_valid` is `null`, because judging it against the wrong schema would call it malformed when it is only newer or older (PS-KNR-019). If the file also breaks the YAML subset, `schema_valid` is `false`.
 
 ## Structure
 
