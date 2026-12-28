@@ -10,7 +10,7 @@ Progress and errors that do not end the run go to stderr.
 
 --until
   green       required checks passed on the current head (every CI check when
-              the base branch requires none)
+              the base branch requires none) and GitHub knows the merge state
   ready      green, Greptile or Macroscope reviewed the current head, and no
               review thread is unresolved (default)
   any-change  stop after the first poll that prints an event
@@ -55,6 +55,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NoReturn
@@ -227,19 +228,23 @@ def lock(repo: str, pr: int) -> Any:
 def required_checks(repo: str, base: str) -> set[str]:
     """Required check names for the base branch, from rulesets and classic branch
     protection. Knowing them up front means a required check that has not started
-    yet counts as pending, instead of green by omission."""
+    yet counts as pending, instead of green by omission. A transient failure is
+    raised for the same reason: the poll loop tries again."""
+    branch = urllib.parse.quote(base, safe="")
     sources = (
         (
-            f"repos/{repo}/rules/branches/{base}",
+            f"repos/{repo}/rules/branches/{branch}",
             '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context',
         ),
-        (f"repos/{repo}/branches/{base}/protection/required_status_checks", ".contexts[]?, .checks[]?.context"),
+        (f"repos/{repo}/branches/{branch}/protection/required_status_checks", ".contexts[]?, .checks[]?.context"),
     )
     names: set[str] = set()
     for path, jq in sources:
         try:
             names.update(gh_lines(["api", path, "--jq", jq]))
         except GhError as error:
+            if error.transient:
+                raise
             if "HTTP 404" not in str(error):  # 404 means no protection, which is normal
                 log(f"could not read required checks from {path}: {error}")
     return names
@@ -253,12 +258,16 @@ class Watcher:
         state = self.load()
         # First run for this PR: record what exists and report nothing.
         self.baseline = state is None
+        # Set once the state holds what a poll saw. Saving before that would make
+        # the next run report every old comment as new.
+        self.recorded = state is not None
         self.state: Json = state or {"reported": [], "summaries": {}, "base_oid": None, "merge_state": None}
         self.reported: set[str] = set(self.state["reported"])
         self.printed: set[str] = set()
         self.events = 0
-        self.required: set[str] | None = None
-        self.prev_snapshot: list[tuple[str, str]] | None = None
+        self.required: set[str] = set()
+        self.required_base: str | None = None
+        self.prev_snapshot: tuple[str, list[tuple[str, str]]] | None = None
         self.pr_files: dict[str, set[str]] = {}
 
     def load(self) -> Json | None:
@@ -292,7 +301,8 @@ class Watcher:
     def finish(self, code: int, lines: Sequence[str] = ()) -> NoReturn:
         for line in lines:
             self.say(line)
-        self.save()
+        if self.recorded:
+            self.save()
         sys.exit(code)
 
     def fetch_pr(self) -> Json:
@@ -349,8 +359,9 @@ class Watcher:
             self.finish(1, [f"closed without merging: {pr['url']}"])
 
         base = pr["baseRefName"]
-        if self.required is None:
+        if self.required_base != base:
             self.required = required_checks(self.repo, base)
+            self.required_base = base
             gate = ", ".join(sorted(self.required)) or "none set, so every CI check gates"
             log(f"watching {self.repo}#{self.pr} until {self.until}; required checks: {gate}")
         checks = self.fetch_checks()
@@ -380,8 +391,9 @@ class Watcher:
         gate_done = bool(gate) and all(bucket(n) != "pending" for n in gate)
         all_done = gate_done and all(c["bucket"] != "pending" for c in watched.values())
         # Checks appear a few seconds after a push. Two identical polls in a row
-        # guard against calling a half-registered set of checks finished.
-        snapshot = sorted((name, c["bucket"]) for name, c in watched.items())
+        # guard against calling a half-registered set of checks finished. The head
+        # is part of it, so the checks of an older commit never count as the first.
+        snapshot = (head, sorted((name, c["bucket"]) for name, c in watched.items()))
         stable = snapshot == self.prev_snapshot
         self.prev_snapshot = snapshot
         green = gate_done and stable and not fail_lines
@@ -439,7 +451,7 @@ class Watcher:
                     reviewed.append(bot)
                 failed = [name for name, c in own_checks.items() if c["bucket"] in FAILED]
                 detail = "; ".join(filter(None, [
-                    next((v for v in map(verdict, (s["body"] for s in summaries)) if v), ""),
+                    next((v for v in map(verdict, (s["body"] for s in reversed(summaries))) if v), ""),
                     f"failed: {', '.join(failed)}" if failed else "",
                 ]))
                 tag = " (advisory, not waited on)" if bot in ADVISORY_BOTS else ""
@@ -492,25 +504,32 @@ class Watcher:
         ]
         summary = "; ".join(p for p in parts if p)
         checks_key = f"checks:{head}"
+        self.recorded = True
 
         # Decide whether to stop. A green or ready line carries the same summary
-        # as the checks line, so it marks that event as reported.
+        # as the checks line, so it marks that event as reported once every check
+        # is done. Neither stops the run while GitHub still computes the merge
+        # state, because the branch may turn out to conflict or be behind.
+        merge_known = merge_state != "UNKNOWN"
         if self.until != "any-change":
             if merge_state == "DIRTY":
                 self.finish(1, [dirty_line])
             if fail_lines:
                 self.finish(1, fail_lines)
-            if green and self.until == "green":
-                self.reported.add(checks_key)
+            if green and merge_known and self.until == "green":
+                if all_done:
+                    self.reported.add(checks_key)
                 self.finish(0, [f"green on {short}: {summary}{self.behind(base, base_oid, head)}"])
             # ready waits for Greptile or Macroscope, never for CodeRabbit.
-            if green and reviewed:
+            if green and reviewed and self.until == "ready":
                 if unresolved:
                     self.finish(1, [f"blocked by {len(unresolved)} unresolved threads on {short}: {' '.join(unresolved)}"])
                 if merge_state == "BEHIND":
                     self.finish(1, [behind_line])
-                self.reported.add(checks_key)
-                self.finish(0, [f"ready on {short}: {summary}{self.behind(base, base_oid, head)}"])
+                if merge_known:
+                    if all_done:
+                        self.reported.add(checks_key)
+                    self.finish(0, [f"ready on {short}: {summary}{self.behind(base, base_oid, head)}"])
         if all_done and (stable or self.baseline):
             self.emit(checks_key, f"checks finished on {short}: {summary}")
         if self.until == "any-change" and self.events:
