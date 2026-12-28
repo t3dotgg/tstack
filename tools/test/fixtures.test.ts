@@ -1,0 +1,85 @@
+// The conforming-validator test (core/CONFORMANCE.md section 3.3).
+
+import { existsSync, readdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { loadBaselines } from '../src/baselines.ts';
+import { failedChecks } from '../src/checks/result.ts';
+import { resolveRoots } from '../src/location.ts';
+import type { DocumentResult, Kind } from '../src/types.ts';
+import { validateFile } from '../src/validate.ts';
+import { expectations, fixturesDir, type Expectation } from './expectations.ts';
+
+// Too broken to say what they are: the command needs `--kind` for these.
+const WITHOUT_A_TAG = [
+  'invalid/contract/001-no-front-matter.md',
+  'invalid/contract/012-byte-order-mark.md',
+  'invalid/contract/013-unclosed-front-matter.md',
+  'invalid/skill-manifest/003-patstack-tag-number.yaml',
+];
+
+const documents = expectations.filter((e) => e.schema !== 'run-report');
+
+function validate({ path, context, evaluation_date }: Expectation, kind: Kind | null) {
+  const userRoot = context === null ? null : join(fixturesDir, 'context', context, 'user');
+  const roots = resolveRoots({ repoRoot: null, userRoot });
+  return validateFile(join(fixturesDir, path), {
+    evaluationDate: evaluation_date,
+    kind,
+    roots,
+    baselines: userRoot === null ? null : () => loadBaselines(roots, evaluation_date),
+  });
+}
+
+const outcome = ({ schema_valid, checks }: DocumentResult) => ({
+  schema_valid,
+  failed_checks: failedChecks(checks),
+});
+
+it('has the 85 fixtures that are not run reports', () => {
+  expect(documents).toHaveLength(85);
+});
+
+describe.each(documents)('$path', (entry) => {
+  const expected = { schema_valid: entry.schema_valid, failed_checks: entry.failed_checks };
+
+  it('gives the expected result', () => {
+    expect(outcome(validate(entry, entry.schema as Kind))).toEqual(expected);
+  });
+
+  it.skipIf(WITHOUT_A_TAG.includes(entry.path))('gives it with the kind inferred', () => {
+    const found = validate(entry, null);
+    expect(found.kind).toBe(entry.schema);
+    expect(outcome(found)).toEqual(expected);
+  });
+});
+
+it('has one entry for each fixture, and every context an entry names (CHK-063)', () => {
+  const files = ['valid', 'invalid'].flatMap((top) =>
+    readdirSync(join(fixturesDir, top), { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile() && !entry.name.startsWith('.'))
+      .map((entry) => join(entry.parentPath, entry.name).slice(fixturesDir.length + 1)),
+  );
+  expect(expectations.map((e) => e.path).sort()).toEqual(files.sort());
+  for (const { context } of expectations) {
+    if (context !== null) expect(existsSync(join(fixturesDir, 'context', context))).toBe(true);
+  }
+});
+
+const adrDir = resolve(import.meta.dirname, '../../docs/adr');
+const adrs = readdirSync(adrDir).filter((name) => /^(?!0000)\d{4}-.*\.md$/.test(name));
+
+it('has the 25 decision records of this repository', () => {
+  expect(adrs).toHaveLength(25);
+});
+
+it.each(adrs)('finds no violation in %s', (name) => {
+  const found = validateFile(join(adrDir, name), {
+    evaluationDate: '2026-12-28',
+    kind: null,
+    roots: resolveRoots({ repoRoot: null, userRoot: null }),
+    baselines: null,
+  });
+  expect(found).toMatchObject({ kind: 'decision-record', schema_valid: true });
+  expect(found.checks.flatMap((c) => c.violations)).toEqual([]);
+});

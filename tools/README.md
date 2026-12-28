@@ -1,0 +1,154 @@
+# patstack validate
+
+Pat Stack describes how AI agent skills declare what they do, and how a project writes down its rules and decisions in files those skills read. `patstack validate` checks such files against the written specification in [`core/`](../core/). It reads them and reports; it changes nothing.
+
+It accepts four kinds of file:
+
+| Kind              | What it is                                                                              |
+| ----------------- | --------------------------------------------------------------------------------------- |
+| `skill-manifest`  | a skill's `patstack.yaml`                                                               |
+| `contract`        | a Markdown file of rules and decisions for a repository or a user, such as `REVIEW.md`  |
+| `baseline`        | the same, published by an organization or a team                                        |
+| `decision-record` | one decision in a file of its own, YAML or JSON, or in the front matter of a `.md` file |
+
+## Running it
+
+It needs Node 26 or later. There is no build step.
+
+```sh
+cd tools
+pnpm install
+cd ..
+node tools/src/cli.ts validate <file>... --evaluation-date YYYY-MM-DD
+```
+
+## Example
+
+Run from the repository root, on a decision record whose `value` disagrees with the option it says was selected:
+
+```sh
+node tools/src/cli.ts validate \
+  schemas/fixtures/invalid/decision-record/012-value-disagrees-with-selected.yaml \
+  --evaluation-date 2026-12-28
+```
+
+It exits with code 1 and prints:
+
+```json
+{
+  "tool": "patstack validate",
+  "core": "0.1",
+  "evaluation_date": "2026-12-28",
+  "documents": [
+    {
+      "path": "schemas/fixtures/invalid/decision-record/012-value-disagrees-with-selected.yaml",
+      "source": null,
+      "kind": "decision-record",
+      "schema_valid": true,
+      "checks": [
+        {
+          "check": "CHK-013",
+          "status": "pass",
+          "violations": [],
+          "not_checked": []
+        },
+        {
+          "check": "CHK-025",
+          "status": "pass",
+          "violations": [],
+          "not_checked": []
+        },
+        {
+          "check": "CHK-027",
+          "status": "fail",
+          "violations": [
+            {
+              "assertion": "option-value",
+              "message": "/value: not the value of option \"three\"",
+              "line": null,
+              "pointer": "/value"
+            }
+          ],
+          "not_checked": []
+        }
+      ]
+    }
+  ],
+  "not_implemented": ["CHK-029", "CHK-031", "CHK-033"],
+  "summary": {
+    "documents": 1,
+    "failed": 1
+  }
+}
+```
+
+The output is always JSON on standard output, errors included.
+
+- `status` is `pass`, `fail` or `not-applicable`.
+- `schema_valid` says whether the data could be read and matches its schema. It is `null` for a file written for another core version, which this version's schema cannot judge.
+- `source` is the file's place under a root, such as `repo:REVIEW.md`, or `null`.
+- `not_checked` lists the parts of a check that could not be run.
+- `not_implemented` lists the checks that would apply to these files but do not exist yet.
+- `summary.failed` counts the files with at least one failing check.
+
+## Options
+
+| Option                         | Meaning                                                                                                                                                                                                                                                                                          |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--evaluation-date YYYY-MM-DD` | Required. The date on which expiry is judged. The tool never reads the clock, so the same command gives the same result on any day.                                                                                                                                                              |
+| `--kind <kind>`                | One of the four kinds. Normally a file says what it is in its `patstack:` tag; use this for a file too broken to say. It applies to every file of the command.                                                                                                                                   |
+| `--repo-root <dir>`            | The repository the files belong to. Enables the checks of where a file sits and what it is called.                                                                                                                                                                                               |
+| `--user-root <dir>`            | The directory holding a user's own contracts and the installed `profiles/organization/<id>/` and `profiles/team/<id>/` baselines. Enables the location checks there, and the check that a repository contract does not copy a mandatory organization rule. It must not be inside the repository. |
+
+Only files are accepted, never directories: finding documents is not something this tool does yet.
+
+**Templates and reference standards that live inside a repository are validated without `--repo-root`.** They are a skill's starting material, not the repository's own contracts, so judged as part of the repository they look misplaced. Their place is checked together with the whole skill package, which this tool does not do yet.
+
+With `--user-root`, the installed organization baselines are read when a repository contract has to be compared with them. If one of them is broken, the command stops with `invalid-baseline` rather than compare against it. Validate the baseline itself to see what is wrong with it.
+
+## Exit codes
+
+| Code | Meaning                                                            |
+| ---- | ------------------------------------------------------------------ |
+| `0`  | No violations.                                                     |
+| `1`  | At least one file has a violation.                                 |
+| `2`  | No result: the output is `{"tool", "error": {"code", "message"}}`. |
+
+| Error code              | Cause                                                                       |
+| ----------------------- | --------------------------------------------------------------------------- |
+| `usage`                 | Wrong arguments, or a file or directory that cannot be read.                |
+| `unknown-kind`          | A file has no readable `patstack:` tag and no `--kind` was given.           |
+| `unsupported-kind`      | A file is tagged as a kind this tool does not handle, such as a run report. |
+| `invalid-baseline`      | An installed organization baseline or profile link is broken.               |
+| `context-in-repository` | The user root or an installed profile leads into the repository.            |
+| `internal`              | A fault in the tool.                                                        |
+
+A file that cannot be taken is never skipped: every such file is named, and no results are printed.
+
+## What is not checked
+
+**A clean result is not a claim that a skill conforms to Pat Stack.** It says only that the checks listed in the output found nothing in the files you named.
+
+Not implemented:
+
+| Checks                                | What they would cover                            |
+| ------------------------------------- | ------------------------------------------------ |
+| CHK-029                               | Changes between revisions of a document.         |
+| CHK-031                               | Whether an exception to a rule is valid.         |
+| CHK-033                               | A scan for secrets.                              |
+| CHK-001, 003, 007, 008, 010, 012, 015 | A skill package as a whole.                      |
+| CHK-040 to CHK-053                    | Run reports, which are not supported at all yet. |
+
+Implemented only in part, and reported under `not_checked`: CHK-004, 005, 014 and 016 need the rest of the skill package, and CHK-021 needs a root to judge a filename and placement. CHK-030 and CHK-032 report `not-applicable` when the run has no baselines to compare with, or no profile the file belongs to.
+
+The behaviour of a skill when it runs is not tested by anything here. The repository's checks on itself, such as CHK-064 (the rules for its ADRs), are not part of this command: an ADR is validated here as a decision record and nothing more.
+
+## Development
+
+Run from inside `tools/`:
+
+```sh
+pnpm verify
+```
+
+It runs type checking, linting, the format check and the tests. The tests include every fixture except the run reports, each of which has to give exactly its expected result.
