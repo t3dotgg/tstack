@@ -79,7 +79,7 @@ FAILED = ("fail", "cancel")
 RANK = {"fail": 4, "cancel": 3, "pending": 2, "pass": 1, "skipping": 0}
 
 QUERY = """
-query($owner: String!, $name: String!, $number: Int!) {
+query($owner: String!, $name: String!, $number: Int!, $before: String) {
   viewer { login }
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -90,7 +90,8 @@ query($owner: String!, $name: String!, $number: Int!) {
       reviews(last: 100) {
         nodes { id url state body commit { oid } author { login __typename } }
       }
-      reviewThreads(last: 100) {
+      reviewThreads(last: 100, before: $before) {
+        pageInfo { hasPreviousPage startCursor }
         nodes {
           isResolved path line
           comments(first: 100) { nodes { id url body author { login __typename } } }
@@ -296,13 +297,33 @@ class Watcher:
         sys.exit(code)
 
     def fetch_pr(self) -> Json:
-        proc = gh([
+        args = [
             "api", "graphql", "-f", f"query={QUERY}",
             "-f", f"owner={self.owner}", "-f", f"name={self.name}", "-F", f"number={self.pr}",
-        ])
-        data = json.loads(proc.stdout)["data"]
+        ]
+        data = json.loads(gh(args).stdout)["data"]
         pr = data["repository"]["pullRequest"]
         pr["viewer"] = data["viewer"]["login"]
+        if pr["state"] != "OPEN":
+            return pr
+
+        # An older unresolved thread still blocks ready. Walk backwards so the
+        # common single-page case needs no extra request.
+        threads = pr["reviewThreads"]
+        page = threads["pageInfo"]
+        seen: set[str] = set()
+        while page["hasPreviousPage"]:
+            cursor = page["startCursor"]
+            if not cursor or cursor in seen:
+                raise GhError("review thread pagination did not advance", True)
+            seen.add(cursor)
+            proc = gh([*args, "-f", f"before={cursor}"])
+            older = json.loads(proc.stdout)["data"]["repository"]["pullRequest"]
+            if older["state"] != "OPEN" or older["headRefOid"] != pr["headRefOid"]:
+                raise GhError("PR changed while reading review threads", True)
+            previous = older["reviewThreads"]
+            threads["nodes"][:0] = previous["nodes"]
+            page = previous["pageInfo"]
         return pr
 
     def fetch_checks(self) -> dict[str, Json]:
