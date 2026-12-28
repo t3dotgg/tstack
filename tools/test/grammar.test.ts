@@ -227,6 +227,23 @@ describe('rule lines', () => {
     expect(found(result.labelViolations)).toEqual([['rule-label', 5]]);
   });
 
+  it('reads an item whose text starts with a non-breaking space', () => {
+    expect(ids('- \u00a0[REV-001] MUST: a')).toEqual(['REV-001']);
+  });
+
+  it('rejects a bad label after a non-breaking space', () => {
+    const result = doc('## Rules\n- \u00a0[REV-002] MUTS: b');
+    expect(found(result.labelViolations)).toEqual([['rule-label', 5]]);
+  });
+
+  it('does not merge an item starting with a non-breaking space into the rule above', () => {
+    const body = '- [REV-001] MUST: a\n- \u00a0[REV-002] MUST: b';
+    expect(rules(body).map((rule) => [rule.id, rule.text])).toEqual([
+      ['REV-001', 'a'],
+      ['REV-002', 'b'],
+    ]);
+  });
+
   it('reports a bad label at the line of its item', () => {
     const result = doc('## Rules\n\n- ok\n- MUST: x\n  y\n');
     expect(found(result.labelViolations)).toEqual([['rule-label', 7]]);

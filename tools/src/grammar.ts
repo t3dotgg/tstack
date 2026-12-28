@@ -32,7 +32,7 @@ const DECISION_OPENING = /^(`{3,})patstack-decision *$/;
 const MISPLACED_DECISION =
   /^(?:[ \t>]|[-*+][ \t]|\d{1,9}[.)][ \t])*(`{3,}|~{3,})[ \t]*patstack-decision[ \t]*$/;
 const FENCE_OPENING = /^(`{3,}|~{3,})/;
-const LIST_MARKER = /^([ \t]*)(?:[-*+]|\d{1,9}[.)])[ \t]+(\S[^]*)$/;
+const LIST_MARKER = /^([ \t]*)(?:[-*+]|\d{1,9}[.)])[ \t]+([^ \t][^]*)$/;
 const ATTEMPTED_LABEL =
   // eslint-disable-next-line no-useless-escape -- verbatim from section 2.4 rule 5
   /^(?:\[[ xX]\][ \t]+)?[*_`]*(?:\[(?![ xX]\][ \t])(?![^\]]*\][(\[])|(?:\S+ )?(?:MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN)[*_`]*:)/;
