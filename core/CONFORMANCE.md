@@ -110,7 +110,7 @@ Run on information contracts at any scope root, on baselines in installed profil
 
 | Check | Assertion | Verifies |
 |---|---|---|
-| CHK-019 | The document follows the extraction grammar of [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) section 2: no BOM, front matter delimiters, line endings normalized, `patstack-decision` fences only at top level with backticks and never misspelled, no unclosed fenced block, no fence inside a fence. Rule labels are CHK-023. | PS-CNT-013, PS-CNT-001 |
+| CHK-019 | The document follows the extraction grammar of [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) section 2: no BOM, front matter delimiters, line endings normalized, `patstack-decision` fences only at top level with backticks, no info string that only resembles it, no unclosed fenced block, no fence inside a fence, no empty item in `## Rules`. Rule labels are CHK-023. | PS-CNT-013, PS-CNT-001 |
 | CHK-020 | Front matter present, YAML subset, carries a valid schema tag, validates as `contract` or `baseline`; no authority, scope, trust or force field. | PS-CNT-001, PS-CNT-007, PS-CNT-008, PS-CNT-012, PS-KNR-002, PS-AUT-002, PS-GEN-008, PS-GEN-007 |
 | CHK-021 | Filename equals the upper-cased `contract` plus `.md`, at the scope root its location defines (for a baseline, directly in its profile directory or the package's `references/` directory); the contract type is not reserved. | PS-CNT-002, PS-CNT-010, PS-CNT-050, PS-DEC-006 |
 | CHK-022 | Required headings present (`## Applicability`, `## Rules` and `## Decisions` in a contract or template; `## Applicability` and `## Rules` in a baseline); no `{{` placeholder in an approved contract. | PS-CNT-003, PS-CNT-011, PS-CNT-051 |

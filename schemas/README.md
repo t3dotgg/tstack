@@ -161,7 +161,7 @@ Checks are evaluated only where a single fixture and its context decide them:
 | Decision record | CHK-027, the front matter part of CHK-064 for `ADR-` ids; CHK-030 and CHK-031 when a context is named | CHK-028: its references point into a containing document that a standalone record does not have |
 | Run report | CHK-040 to CHK-052, with the `code-review-manifest` context | None |
 
-The extraction grammar and the rule-line grammar meet in two checks. Following their assertions, CHK-023 is used for a list item in `## Rules` that attempts a label and gets it wrong (`invalid/contract/009`, `024` and `025`), and CHK-019 for every other violation of the grammar. The numbers `017` to `019` are not reused: they pinned continuation lines, `*` bullets and nested rules, which are valid since ADR-0006 was decided (`valid/contract/011` to `013`).
+The extraction grammar and the rule-line grammar meet in two checks. Following their assertions, CHK-023 is used for a label in `## Rules` that is wrong (`invalid/contract/009`, `024`, `025` and `029`) or that does not start a list item (`030`), and CHK-019 for every other violation of the grammar. The numbers `017` to `019` are not reused: they pinned continuation lines, `*` bullets and nested rules, which are valid since ADR-0006 was decided (`valid/contract/011` to `013`).
 
 ## Validating a Markdown document
 

@@ -155,6 +155,12 @@ describe('decision blocks', () => {
     `${FENCE}patstack-decision\u00a0`,
     '~~~ PATSTACK-DECISION',
     `- ${FENCE}patstack-decision yaml`,
+    `- [ ] ${FENCE}patstack-decision`,
+    `${FENCE}\u00a0patstack_decision`,
+    `${FENCE}pat-stack-decision`,
+    `${FENCE}decision`,
+    `${FENCE}yaml patstack_decision`,
+    `${FENCE}patstack-decision title=\`x\``,
   ])('rejects %j, which only resembles a decision block', (opening) => {
     const closing = opening.startsWith('~') ? '~~~' : FENCE;
     const result = doc(`${opening}\nid: REV-009\n${opening.startsWith('-') ? '' : closing}\n`);
@@ -162,16 +168,21 @@ describe('decision blocks', () => {
     expect(result.records).toEqual([]);
   });
 
-  it('leaves other info strings alone, even if they mention Pat Stack', () => {
-    const result = doc(`${FENCE}yaml title="patstack.yaml"\nid: x\n${FENCE}`);
-    expect(result.grammarViolations).toEqual([]);
-  });
+  it.each(['title="patstack.yaml"', 'title="patstack-decision example"'])(
+    'leaves the info string yaml %s alone',
+    (attribute) => {
+      const result = doc(`${FENCE}yaml ${attribute}\nid: x\n${FENCE}`);
+      expect(result.grammarViolations).toEqual([]);
+    },
+  );
 
   it.each([
     ['a record', `${FENCE}sh\necho hi\n\n${RECORD}`, 7],
     ['rules', `${FENCE}sh\n- [REV-002] MUST: b\n${FENCE}js\nx\n${FENCE}`, 6],
     ['another record', `${FENCE}patstack-decision\nid: REV-001\n${RECORD}`, 6],
     ['anything between tildes', `~~~\na\n~~~~ js\n~~~~`, 6],
+    ['rules between indented openings', `  ${FENCE}sh\n${FENCE}\nx\n\n  ${FENCE}sh\n${FENCE}`, 8],
+    ['rules between indented closings', `${FENCE}\nx\n ${FENCE}\n\nx\n${FENCE}`, 6],
     ['what follows a closing fence with a tab', `${FENCE}sh\na\n${FENCE}\t\nb\n${FENCE}`, 6],
   ])('rejects an unclosed block that swallows %s', (_, body, line) => {
     expect(found(doc(body).grammarViolations)).toEqual([['nested-fence', line]]);
@@ -190,6 +201,11 @@ describe('decision blocks', () => {
   it.each(['x', 'patstack-decision'])('reads ```%s``` at column 0 as inline code', (code) => {
     const result = doc(`${FENCE}${code}${FENCE} is code.\n\n${RECORD}`);
     expect(result).toMatchObject({ grammarViolations: [], records: [{ text: 'id: REV-009' }] });
+  });
+
+  it('opens a block with backticks in its info string, unless they close inline code', () => {
+    const block = `${FENCE}sh title=\`test\`\nx\n${FENCE}`;
+    expect(ids(`${block}\n- [REV-002] MUST: b\n\n${block}`)).toEqual(['REV-002']);
   });
 
   it('does not scan the content of a record', () => {
@@ -304,10 +320,37 @@ describe('rule lines', () => {
     ['in a heading', 'Text.\n### [REV-002] MUST: b'],
     ['after a task box', 'Text.\n- [ ] - [REV-002] MUST: b'],
     ['with a malformed id', 'Text.\n[REV-2] MUST: b'],
+    ['after a number', '- [REV-001] MUST: a\n  2. > [REV-002] WITHDRAWN: b'],
+    ['after a marker without a space', '- [REV-001] MUST: a\n-[REV-002] MUST: b'],
+    ['after a marker and a no-break space', '- [REV-001] MUST: a\n-\u00a0[REV-002] MUST: b'],
+    ['after another bullet', '- [REV-001] MUST: a\n\u2022 [REV-002] MUST: b'],
+    ['after other text', 'Text.\n- **Security:** [REV-002] MUST: b'],
+    ['after another rule', 'Text.\n- [REV-001] MUST: a [REV-002] MUST: b'],
+    ['in a table', 'Text.\n| [REV-002] MUST: b |'],
+    ['in the heading that ends the section', 'Text.\n## [REV-002] MUST: b'],
   ])('rejects a label that starts no item, %s', (_, body) => {
     const result = doc(`## Rules\n${body}`);
     expect(found(result.labelViolations)).toEqual([['rule-label', 4 + body.split('\n').length]]);
     expect(result.rules.map((rule) => rule.id)).not.toContain('REV-002');
+  });
+
+  it.each([
+    ['at the end', '- [REV-001] MUST: Keep coverage above\n80.'],
+    ['before another item', '-\n- [REV-001] MUST: a'],
+    ['before a paragraph', '-\n\nText.'],
+  ])('rejects an item without text %s', (_, body) => {
+    const line = body.startsWith('-\n') ? 5 : 6;
+    expect(found(doc(`## Rules\n${body}`).grammarViolations)).toEqual([['empty-item', line]]);
+  });
+
+  it.each(['- - -', '* * *', ' -  -  - - '])('accepts %j as a break between items', (line) => {
+    const result = doc(`## Rules\n- [REV-001] MUST: a\n${line}\n- [REV-002] MUST: b`);
+    expect(result.grammarViolations).toEqual([]);
+    expect(result.rules.map((rule) => rule.id)).toEqual(['REV-001', 'REV-002']);
+  });
+
+  it('starts an indented item when no item is open', () => {
+    expect(ids('  -\n    [REV-001] MUST: a')).toEqual(['REV-001']);
   });
 
   it('reads a rule wrapped right after its id', () => {

@@ -171,9 +171,9 @@ If the skill has a primary contract, write its template at the path the manifest
 Follow the extraction grammar ([INFORMATION-CONTRACTS section 2](../core/INFORMATION-CONTRACTS.md#2-extraction-grammar)), because a violation makes the document invalid rather than partly read:
 
 - under `## Rules`, write advice as plain bullets: they are guidance, which the agent weighs by judgment (PS-CNT-052);
-- add a label, `- [<item-id>] <KEYWORD>: <text>`, only to a rule that has to be enforced, waived, cited or tracked. A capitalized `MUST` without a label gives no force, and a malformed label, or one outside a list item, makes the document invalid;
+- add a label, `- [<item-id>] <KEYWORD>: <text>`, only to a rule that has to be enforced, waived, cited or tracked. A capitalized `MUST` without a label gives no force, and a malformed label, or one anywhere but at the start of a list item, makes the document invalid;
 - each decision record sits in its own top-level fenced block with the info string `patstack-decision`, never indented, quoted or fenced with tildes;
-- close every code block, and put a longer fence around an example that itself shows a fence;
+- close every code block with a fence that is not indented, and put a longer fence around an example that itself shows a fence;
 - placeholders (`{{...}}`) are allowed because the template is `proposed`, and bootstrap fills or removes every one before anything is written as `approved`.
 
 Records in a template carry `origin: bootstrapped`, and every topic they use is declared in step 5. Choose an item-id prefix for the contract type (`REV-` for `review`) and number from `001`.

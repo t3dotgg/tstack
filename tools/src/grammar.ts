@@ -31,17 +31,19 @@ export interface ParsedDocument {
 // `[^]` rather than `.`: a U+2028 in a line must not hide a heading or a list item.
 const HEADING = /^(#{1,6}) ([^]*)$/;
 const DECISION_OPENING = /^(`{3,})patstack-decision *$/;
-// As in CommonMark, "```x``` is code" opens nothing: backticks cannot follow a backtick fence.
-const FENCE_OPENING = /^(`{3,}(?=[^`]*$)|~{3,})/;
-const RESEMBLES_DECISION =
-  /^(?:[ \t>]|(?:[-*+]|\d{1,9}[.)]|\[[ x]\])[ \t])*(?:`{3,}(?=[^`]*$)|~{3,})(?:\s*patstack|[^]*patstack-decision)/i;
+const FENCE = /^(?:`{3,}|~{3,})/;
+const INLINE_CODE = /^(`{3,})(?!`)[^]*?(?<!`)\1(?!`)/; // "```x``` is code" opens no block
+const DECISION_PREFIX = /^(?:[\s>]|(?:[-*+]|\d{1,9}[.)]|\[[ xX]\])\s)*/;
+const RESEMBLES_DECISION = /(?:^|\s)(?:patstack|[^\s=]*decision)/i;
 const LIST_MARKER =
   /^([ \t]*)(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:[-*+]|\d{1,9}[.)])(?:[ \t]+([^ \t][^]*)|[ \t]*)$/;
+const BREAK = /^[ \t]*([-*])(?:[ \t]*\1){2,}[ \t]*$/;
 const ATTEMPTED_LABEL =
   // eslint-disable-next-line no-useless-escape -- verbatim from section 2.4 rule 5
   /^(?:\[[ xX]\][ \t]+)?[*_`]*(?:\[(?![ xX]\][ \t])(?![^\]]*\][(\[])|(?:\S+ )?(?:MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN)[*_`]*:)/;
-const STRAY_LABEL =
-  /^(?:[ \t>]|(?:[-*+]|\d{1,9}[.)]|\[[ xX]\])[ \t])*[*_`]*\[[^\]]*\][*_`]*[ \t]*[*_`]*(?:MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN)[*_`]*:/;
+const LABEL =
+  /\[[^\][]*\][*_`]*(?:\s+[*_`]*)?(?:MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN)[*_`]*:/;
+const LEADING_LABEL = new RegExp(`^(?:\\[[ xX]\\][ \\t]+)?[*_\`]*${LABEL.source}`);
 const RULE_LINE =
   /^\[(?<id>[A-Z][A-Z0-9]{1,9}-[0-9]{3,})\] (?<kw>MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN): (?<text>\S.*)$/;
 
@@ -52,6 +54,7 @@ interface Fence {
 }
 interface Item {
   lines: string[];
+  isBreak: boolean; // "- - -" separates items, as "---" does
   line: number;
   afterBlank: boolean;
 }
@@ -66,6 +69,17 @@ const violation = (assertion: string, message: string, line: number | null): Vio
 /** Whether the name is that of a Markdown file, in any letter case. */
 export const isMarkdown = (path: string): boolean =>
   ['.md', '.markdown'].includes(extname(path).toLowerCase());
+
+/** The run of backticks or tildes with which the line opens a fenced block, if it opens one. */
+const openingRun = (line: string): string | undefined =>
+  INLINE_CODE.test(line) ? undefined : FENCE.exec(line)?.[0];
+
+/** Whether the line looks like the opening of a decision block, wherever it stands. */
+const resemblesDecision = (line: string): boolean => {
+  const rest = line.replace(DECISION_PREFIX, '');
+  const run = openingRun(rest);
+  return run !== undefined && RESEMBLES_DECISION.test(rest.slice(run.length));
+};
 
 const closes = (line: string, marker: string): boolean => {
   const run = line.replace(/ +$/, '');
@@ -121,6 +135,12 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
       .map((line) => line.trim())
       .filter((line) => line !== '')
       .join(' ');
+    if (text === '' && !item.isBreak) {
+      // Such as "80." at the start of a wrapped line, which cuts the rule above it short.
+      result.grammarViolations.push(
+        violation('empty-item', 'a list marker that no text follows', item.line),
+      );
+    }
     if (ATTEMPTED_LABEL.test(text)) {
       const label = RULE_LINE.exec(text)?.groups;
       if (label) {
@@ -135,10 +155,10 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
     item = null;
   };
 
-  const rejectStrayLabel = (line: string, number: number): void => {
-    if (!STRAY_LABEL.test(line)) return;
+  const rejectStrayLabel = (text: string, number: number): void => {
+    if (!LABEL.test(text)) return;
     result.labelViolations.push(
-      violation('rule-label', `a rule label that does not start a list item: ${line}`, number),
+      violation('rule-label', `a rule label that does not start a list item: ${text}`, number),
     );
   };
 
@@ -148,7 +168,7 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
     let first = false; // whether the line holds the first text of an item
     if (marker && (marker[1] === '' || !item || ATTEMPTED_LABEL.test(text))) {
       endItem();
-      item = { lines: [text], line: number, afterBlank: false };
+      item = { lines: [text], isBreak: BREAK.test(line), line: number, afterBlank: false };
       first = true;
     } else if (line.trim() === '') {
       if (item) item.afterBlank = true;
@@ -161,7 +181,7 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
       item.afterBlank = false;
     }
     // endItem checks the label that an item starts with: it can be wrapped over several lines.
-    if (!(first && ATTEMPTED_LABEL.test(text))) rejectStrayLabel(line, number);
+    rejectStrayLabel(first ? text.replace(LEADING_LABEL, '') : line, number);
   };
 
   for (const [index, line] of lines.entries()) {
@@ -169,7 +189,7 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
     if (fence) {
       if (!closes(line, fence.marker)) {
         // Either this block was never closed, or its content needs a longer fence around it.
-        if (FENCE_OPENING.exec(line)?.[1]?.startsWith(fence.marker)) {
+        if (openingRun(line.trimStart())?.startsWith(fence.marker)) {
           result.grammarViolations.push(
             violation(
               'nested-fence',
@@ -201,17 +221,17 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
     }
 
     const decision = DECISION_OPENING.exec(line)?.[1];
-    if (!decision && RESEMBLES_DECISION.test(line)) {
+    if (!decision && resemblesDecision(line)) {
       result.grammarViolations.push(
         violation(
           'decision-fence',
-          'a decision block opens with backticks at column 0, directly followed by "patstack-decision"',
+          'a decision block opens with backticks at column 0, directly followed by "patstack-decision" alone',
           number,
         ),
       );
     }
     // A misspelled opening at column 0 is still a block: its closing fence must not open one.
-    const opening = decision ?? FENCE_OPENING.exec(line)?.[1];
+    const opening = decision ?? openingRun(line);
     if (opening) {
       endItem();
       fence = { marker: opening, line: number, content: decision ? [] : null };
