@@ -686,7 +686,7 @@ The specification-only phase (ADR-0003, approved) is over, and the shared runtim
 
 - in the validator: run reports, and with them CHK-040 to CHK-053; the checks of a skill package as a whole (CHK-001, CHK-003, CHK-007, CHK-008, CHK-010, CHK-012 and CHK-015); and CHK-029, CHK-031 and CHK-033;
 - the rest of the checks it implements only in part, which [its README](../tools/README.md#what-is-not-checked) lists;
-- a committed implementation of the self-checks CHK-060, CHK-061, CHK-062, CHK-064, CHK-065 and CHK-066 of section 12 (the tests in `tools/` perform CHK-063 for every fixture except the run reports);
+- a committed implementation of the self-checks CHK-060, CHK-061, CHK-062, CHK-064, CHK-065 and CHK-066 of section 12. The tests in `tools/` perform CHK-063 for every fixture except the run reports, and part of CHK-064: they validate every ADR's front matter as a decision record, but do not check every field rule of PS-GEN-012, the required body headings or the index;
 - discovery, the resolver, the drift detector and the packager;
 - a behavioural harness implementing sections 4 to 9;
 - the machine schema of `scenarios.yaml`, which ships with the harness (ADR-0018);
@@ -696,7 +696,7 @@ Since `tools/` exists, CHK-067 applies.
 
 The tools are written in TypeScript on Node LTS, and work on the reference skills of INTENT Phase 3 waits for the resolver as well as the rest of the validator (ADR-0005, approved).
 
-The consequence is stated once, here, and cited elsewhere: **no skill can claim conformance to core 0.1 until both a validator and a harness exist** (PS-CNF-001). No harness exists, and a check the validator does not implement cannot be run. Fixtures are verified as section 3.5 describes, which supports review of the schemas but no claim. Core operations in 0.x may use any conforming validator the operator supplies (section 3.3; [EXECUTION-PRINCIPLES](EXECUTION-PRINCIPLES.md) section 3).
+The consequence is stated once, here, and cited elsewhere: **no skill can claim conformance to core 0.1 until both a validator and a harness exist** (PS-CNF-001). No harness exists, and the validator does not implement every check that a claim needs. Fixtures are verified as section 3.5 describes, which supports review of the schemas but no claim. Core operations in 0.x may use any conforming validator the operator supplies (section 3.3; [EXECUTION-PRINCIPLES](EXECUTION-PRINCIPLES.md) section 3).
 
 ## 12. Self-checks on this repository
 

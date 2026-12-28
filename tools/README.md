@@ -141,7 +141,7 @@ Not implemented:
 | CHK-001, 003, 007, 008, 010, 012, 015 | A skill package as a whole.                      |
 | CHK-040 to CHK-053                    | Run reports, which are not supported at all yet. |
 
-Implemented only in part, and reported under `not_checked`: CHK-004, 005, 014 and 016 need the rest of the skill package, and CHK-021 needs a root to judge a filename and placement. CHK-030 reports `not-applicable` without `--user-root`, when no organization baseline is installed under it, and for a user's own contract. CHK-032 reports `not-applicable` for a baseline that is not in a profile directory under `--user-root`.
+Implemented only in part, and reported under `not_checked`: CHK-004, 005, 011, 014 and 016 need the rest of the skill package, and CHK-021 needs a root to judge a filename and placement. CHK-030 reports `not-applicable` without `--user-root`, when no organization baseline is installed under it, and for a user's own contract. CHK-032 reports `not-applicable` for a baseline that is not in a profile directory under `--user-root`.
 
 The behaviour of a skill when it runs is not tested by anything here. The repository's checks on itself, such as CHK-064 (the rules for its ADRs), are not part of this command: an ADR is validated here as a decision record and nothing more.
 

@@ -104,7 +104,7 @@ describe('checkManifest', () => {
       'CHK-005': ['path-exists', 'steps-anchor'],
       'CHK-006': [],
       'CHK-009': [],
-      'CHK-011': [],
+      'CHK-011': ['other-package-files'],
       'CHK-014': ['template-records'],
       'CHK-016': ['steps-sections'],
     });

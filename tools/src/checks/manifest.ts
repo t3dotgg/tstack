@@ -184,7 +184,9 @@ export function checkManifest(
     run('CHK-005', () => checkPaths(manifest), ['path-exists', 'steps-anchor']),
     run('CHK-006', () => checkPrimary(manifest)),
     run('CHK-009', () => checkVerification(manifest)),
-    run('CHK-011', () => schema.filter((v) => v.assertion === 'unknown-key')),
+    run('CHK-011', () => schema.filter((v) => v.assertion === 'unknown-key'), [
+      'other-package-files',
+    ]),
     run('CHK-014', () => checkTopics(manifest), ['template-records']),
     run('CHK-016', () => checkRepoReferences(manifest), ['steps-sections']),
   ];
