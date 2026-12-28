@@ -12,6 +12,7 @@ interface SchemaFile {
     string,
     {
       allOf?: { not?: { enum?: string[] } }[];
+      not?: { pattern?: string };
       properties?: { topic?: { not?: { pattern?: string } } };
     }
   >;
@@ -34,6 +35,17 @@ function reservedContractTypes(): ReadonlySet<string> {
 }
 
 export const RESERVED_CONTRACT_TYPES = reservedContractTypes();
+
+function reservedItemPrefix(): RegExp {
+  const pattern = common.$defs?.['item-id']?.not?.pattern;
+  if (!pattern) {
+    throw new Error('common.schema.json: no reserved prefix in $defs["item-id"]');
+  }
+  return new RegExp(pattern, 'u');
+}
+
+/** Matches the item ids no document uses. */
+export const RESERVED_ITEM_PREFIX = reservedItemPrefix();
 
 function reservedTopicPrefix(): RegExp {
   const { $defs } = load('skill-manifest');

@@ -1,44 +1,24 @@
 // Static checks of a skill manifest on its own (core/CONFORMANCE.md section 2.2).
 
-import { CORE_VERSION, escapeSegment, readTag, RESERVED_TOPIC_PREFIX } from '../schemas.ts';
+import { escapeSegment, RESERVED_TOPIC_PREFIX } from '../schemas.ts';
 import type { CheckResult, Violation } from '../types.ts';
+import {
+  coreVersionCheck,
+  entries,
+  field,
+  isIncompatible,
+  isMapping,
+  list,
+  prefixOf,
+  syntaxCheck,
+  taggedVersion,
+  text,
+  violation,
+  type Entry,
+  type Mapping,
+  type Text,
+} from './data.ts';
 import { notApplicable, result } from './result.ts';
-
-type Mapping = Record<string, unknown>;
-
-interface Entry {
-  value: Mapping;
-  pointer: string;
-}
-
-interface Text {
-  value: string;
-  pointer: string;
-}
-
-const isMapping = (value: unknown): value is Mapping =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
-
-const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
-
-/** The mappings in a list, each with its pointer. Anything else is the schema's problem. */
-const entries = (value: unknown, pointer: string): Entry[] =>
-  list(value).flatMap((item, index) =>
-    isMapping(item) ? [{ value: item, pointer: `${pointer}/${String(index)}` }] : [],
-  );
-
-const text = (value: unknown, pointer: string): Text[] =>
-  typeof value === 'string' ? [{ value, pointer }] : [];
-
-const field = ({ value, pointer }: Entry, key: string): Text[] =>
-  text(value[key], `${pointer}/${key}`);
-
-const violation = (assertion: string, pointer: string, message: string): Violation => ({
-  assertion,
-  message: `${pointer}: ${message}`,
-  line: null,
-  pointer,
-});
 
 /** A violation for each string that an earlier one already holds. */
 function duplicates(assertion: string, strings: Text[]): Violation[] {
@@ -98,9 +78,6 @@ function checkPrimary(manifest: Mapping): Violation[] {
       .map((c) => violation('primary-template', c.pointer, 'a primary contract needs a template')),
   ];
 }
-
-/** The contract type a topic or family belongs to: what precedes its first dot. */
-const prefixOf = (topic: string): string => topic.replace(/\..*$/s, '');
 
 /** The declaration that covers a topic: its own, or else its family's. */
 function declarationOf(manifest: Mapping, topic: string): Mapping | undefined {
@@ -206,38 +183,15 @@ export function checkManifest(
   schema: Violation[],
 ): CheckResult[] {
   const manifest = isMapping(data) ? data : {};
-  const tag = readTag(data);
-  const version = tag?.kind === 'skill-manifest' ? tag.version : null;
-  // While the major version is 0, every other minor is incompatible (PS-PKG-008).
-  const incompatible = version !== null && version !== CORE_VERSION;
-
-  const coreVersion =
-    version === null
-      ? notApplicable('CHK-004')
-      : result(
-          'CHK-004',
-          incompatible
-            ? [violation('core-version', '/patstack', `core ${version} is not ${CORE_VERSION}`)]
-            : [],
-          ['carried-core-block'],
-        );
+  const version = taggedVersion(data, 'skill-manifest');
+  const incompatible = isIncompatible(version);
 
   const run = (check: string, violations: () => Violation[], notChecked?: string[]) =>
     incompatible ? notApplicable(check) : result(check, violations(), notChecked);
 
-  // YAML is read before the version is known (KNOWLEDGE-RESOLUTION section 7.1), so its
-  // violations stand under any version; the schema's do not.
-  const syntax =
-    incompatible && !yaml.length
-      ? notApplicable('CHK-002')
-      : result(
-          'CHK-002',
-          [...yaml, ...(incompatible ? [] : schema)].map((v) => ({ ...v, assertion: 'schema' })),
-        );
-
   return [
-    syntax,
-    coreVersion,
+    syntaxCheck('CHK-002', yaml, schema, incompatible),
+    coreVersionCheck('CHK-004', version, ['carried-core-block']),
     run('CHK-005', () => checkPaths(manifest), ['path-exists', 'steps-anchor']),
     run('CHK-006', () => checkPrimary(manifest)),
     run('CHK-009', () => checkVerification(manifest)),

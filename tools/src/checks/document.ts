@@ -1,0 +1,222 @@
+// Static checks of an information contract or baseline on its own (core/CONFORMANCE.md
+// section 2.3).
+
+import type { ParsedDocument, RecordBlock } from '../grammar.ts';
+import { RESERVED_CONTRACT_TYPES, RESERVED_ITEM_PREFIX, validateSchema } from '../schemas.ts';
+import type { CheckResult, Violation } from '../types.ts';
+import { readYaml } from '../yaml.ts';
+import {
+  coreVersionCheck,
+  isIncompatible,
+  isMapping,
+  list,
+  prefixOf,
+  relabel,
+  syntaxCheck,
+  taggedVersion,
+  violation,
+  type Mapping,
+} from './data.ts';
+import { checkOptions } from './record.ts';
+import { notApplicable, result } from './result.ts';
+
+export interface DocumentInput {
+  kind: 'contract' | 'baseline';
+  parsed: ParsedDocument;
+  data: unknown; // the front matter
+  yaml: Violation[];
+  schema: Violation[];
+  evaluationDate: string;
+}
+
+/** A decision block whose content could be read as a mapping. */
+interface EmbeddedRecord {
+  value: Mapping;
+  line: number;
+}
+
+function readRecord({ text, line }: RecordBlock): {
+  record: EmbeddedRecord | null;
+  violations: Violation[];
+} {
+  const { data, violations } = readYaml(text, line);
+  const record = isMapping(data) ? { value: data, line } : null;
+  // Schema violations of something that did not parse would only repeat the YAML ones.
+  const unreadable = !record || violations.some((v) => v.assertion === 'yaml-syntax');
+  const schema = unreadable
+    ? []
+    : validateSchema('decision-record', data).map((v) => ({ ...v, line }));
+  return { record, violations: relabel([...violations, ...schema], 'record-schema') };
+}
+
+function checkHeadings({ kind, parsed, data }: DocumentInput): Violation[] {
+  const required = ['Applicability', 'Rules', ...(kind === 'contract' ? ['Decisions'] : [])];
+  const missing = required
+    .filter((name) => !parsed.headings.some((h) => h.level === 2 && h.text === name))
+    .map((name) => violation('heading', null, `no "## ${name}" heading`));
+
+  const approved = kind === 'contract' && isMapping(data) && data['status'] === 'approved';
+  const { body } = parsed;
+  if (!approved || !body) return missing;
+  const placeholders = body.text
+    .split('\n')
+    .flatMap((content, index) =>
+      content.includes('{{')
+        ? [violation('placeholder', null, 'placeholder in an approved contract', body.line + index)]
+        : [],
+    );
+  return [...missing, ...placeholders];
+}
+
+/** An id as its prefix and number, so that REV-003 and REV-0003 are one. */
+function itemKey(id: string): string {
+  const [, prefix, number] = /^(.*)-(\d+)$/s.exec(id) ?? [];
+  return prefix === undefined || number === undefined ? id : `${prefix}-${String(BigInt(number))}`;
+}
+
+function checkItemIds({ rules }: ParsedDocument, records: EmbeddedRecord[]): Violation[] {
+  const items = [
+    ...rules.map(({ id, line }) => ({ id, line })),
+    ...records.flatMap(({ value, line }) =>
+      typeof value['id'] === 'string' ? [{ id: value['id'], line }] : [],
+    ),
+  ].sort((a, b) => a.line - b.line);
+  const seen = new Set<string>();
+  return items.flatMap(({ id, line }) => {
+    const found: Violation[] = [];
+    if (RESERVED_ITEM_PREFIX.test(id)) {
+      found.push(violation('reserved-prefix', null, `"${id}" uses a reserved prefix`, line));
+    }
+    const key = itemKey(id);
+    if (seen.has(key)) {
+      found.push(violation('duplicate-id', null, `"${id}" is already used`, line));
+    }
+    seen.add(key);
+    return found;
+  });
+}
+
+/** Whether a record is in force at the date, whatever paths it applies to. Dates are strings. */
+function isEffective({ status, expires }: Mapping, date: string): boolean {
+  if (status !== 'approved') return false;
+  return expires === undefined || (typeof expires === 'string' && expires >= date);
+}
+
+function checkRecordTopics(
+  records: EmbeddedRecord[],
+  contract: unknown,
+  date: string,
+): Violation[] {
+  const decided = new Set<string>();
+  return records.flatMap(({ value, line }) => {
+    const { topic } = value;
+    if (typeof topic !== 'string') return [];
+    const found: Violation[] = [];
+    if (typeof contract === 'string' && prefixOf(topic) !== contract) {
+      found.push(
+        violation('topic-prefix', '/topic', `"${topic}" is not a "${contract}" topic`, line),
+      );
+    }
+    if (isEffective(value, date)) {
+      if (decided.has(topic)) {
+        found.push(
+          violation('duplicate-topic', '/topic', `a second effective record on "${topic}"`, line),
+        );
+      }
+      decided.add(topic);
+    }
+    return found;
+  });
+}
+
+/** Whether `supersedes` or `superseded_by` of a record names the id. */
+const names = (value: unknown, id: unknown): boolean =>
+  Array.isArray(value) ? value.includes(id) : value === id;
+
+function checkSupersession(records: EmbeddedRecord[]): Violation[] {
+  const byId = new Map(records.map(({ value }) => [value['id'], value]));
+  return records.flatMap(({ value, line }) => {
+    const { id, status, supersedes, superseded_by: successor } = value;
+    const references = [
+      ...list(supersedes).map((target) => ({
+        target,
+        pointer: '/supersedes',
+        back: 'superseded_by',
+        // A proposed record's supersession is pending.
+        settled: typeof status === 'string' && status !== 'proposed',
+      })),
+      { target: successor, pointer: '/superseded_by', back: 'supersedes', settled: true },
+    ];
+    return references.flatMap(({ target, pointer, back, settled }) => {
+      if (typeof target !== 'string') return [];
+      const other = byId.get(target);
+      if (!other) {
+        return [violation('unresolved', pointer, `no record "${target}" in the document`, line)];
+      }
+      return settled && typeof id === 'string' && !names(other[back], id)
+        ? [violation('not-reciprocal', pointer, `"${target}" does not name "${id}" back`, line)]
+        : [];
+    });
+  });
+}
+
+function checkForce(records: EmbeddedRecord[]): Violation[] {
+  return records
+    .filter(({ value }) => value['force'] === undefined)
+    .map(({ line }) =>
+      violation('missing-force', null, 'a baseline record states its force', line),
+    );
+}
+
+/**
+ * The document checks this tool implements, one result each, in ascending order. `data`, `yaml`
+ * and `schema` are what reading and validating the front matter reported.
+ */
+export function checkDocument(input: DocumentInput): CheckResult[] {
+  const { kind, parsed, yaml, schema, evaluationDate } = input;
+  const data = isMapping(input.data) ? input.data : {};
+  const version = taggedVersion(data, kind);
+  const incompatible = isIncompatible(version);
+  const located = parsed.frontMatter !== null;
+
+  const run = (
+    check: string,
+    applicable: boolean,
+    violations: () => Violation[],
+    notChecked?: string[],
+  ) =>
+    applicable && !incompatible ? result(check, violations(), notChecked) : notApplicable(check);
+
+  // A missing front matter fails CHK-020 even if the caller had nothing to validate.
+  const missing =
+    located || yaml.length || schema.length
+      ? []
+      : [violation('schema', null, 'the document has no front matter')];
+
+  const blocks = parsed.records.map(readRecord);
+  const records = blocks.flatMap(({ record }) => (record ? [record] : []));
+  const contract = data['contract'];
+
+  return [
+    coreVersionCheck('CHK-013', version),
+    run('CHK-019', true, () => parsed.grammarViolations),
+    syntaxCheck('CHK-020', yaml, [...schema, ...missing], incompatible),
+    run(
+      'CHK-021',
+      located,
+      () =>
+        typeof contract === 'string' && RESERVED_CONTRACT_TYPES.has(contract)
+          ? [violation('reserved-type', '/contract', `"${contract}" is a reserved contract type`)]
+          : [],
+      ['filename', 'placement'],
+    ),
+    run('CHK-022', located, () => checkHeadings(input)),
+    run('CHK-023', located, () => parsed.labelViolations),
+    run('CHK-024', located, () => checkItemIds(parsed, records)),
+    run('CHK-025', located, () => blocks.flatMap((b) => b.violations)),
+    run('CHK-026', located, () => checkRecordTopics(records, contract, evaluationDate)),
+    run('CHK-027', located, () => records.flatMap(({ value, line }) => checkOptions(value, line))),
+    run('CHK-028', located, () => checkSupersession(records)),
+    run('CHK-034', located && kind === 'baseline', () => checkForce(records)),
+  ];
+}
