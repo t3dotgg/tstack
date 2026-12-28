@@ -1,0 +1,158 @@
+import { symlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { loadBaselines, type Baselines } from '../src/baselines.ts';
+import { checkDocument, readDocument } from '../src/checks/document.ts';
+import type { Location } from '../src/location.ts';
+import type { CheckResult } from '../src/types.ts';
+import { baseline, contract, record, toolError, tree } from './tree.ts';
+
+const DATE = '2026-12-03';
+const PATH = 'profiles/organization/acme/REVIEW.md';
+const RULE = 'Every change is reviewed by a second engineer.';
+const APPROVED = ['status: approved', 'force: must'];
+
+const load = (files: Record<string, string>): Baselines => loadBaselines(tree(files), DATE);
+
+describe('loadBaselines', () => {
+  it('collects the mandatory items and rules of the organization profiles', () => {
+    const rules = [
+      `- [SEC-001] MUST: ${RULE}`,
+      '- [SEC-002] MUST NOT: x',
+      '- [SEC-003] SHOULD: y',
+      '',
+    ].join('\n');
+    const decisions = [
+      record('SEC-004', APPROVED),
+      record('SEC-005', ['status: approved', 'force: should']),
+      record('SEC-006', ['status: revoked', 'force: must']),
+      record('SEC-007', [...APPROVED, 'expires: "2026-12-02"']),
+    ]
+      .map((block, index) => block.replace('review.style', `review.t${String(index)}`))
+      .join('');
+    const loaded = load({
+      [PATH]: baseline('acme', rules, decisions),
+      'profiles/team/web/REVIEW.md': baseline('web', '- [WEB-001] MUST: team rule\n'),
+    });
+    expect([...loaded.mustItems]).toEqual(
+      ['SEC-001', 'SEC-002', 'SEC-004'].map((id) => `org/acme:REVIEW.md#${id}`),
+    );
+    expect([...loaded.mustRules]).toEqual([`MUST: ${RULE}`, 'MUST NOT: x']);
+  });
+
+  it.each([{}, { 'profiles/team/web/REVIEW.md': 'not a baseline' }])(
+    'finds none without organization profiles (%#)',
+    (files: Record<string, string>) => {
+      expect(load(files)).toEqual({ mustItems: new Set(), mustRules: new Set() });
+    },
+  );
+
+  it('ignores what is not a baseline of a profile', () => {
+    const loaded = load({
+      'profiles/organization/REVIEW.md': 'misplaced',
+      'profiles/organization/.git/REVIEW.md': 'x',
+      'profiles/organization/acme/README.md': 'x',
+      'profiles/organization/acme/License.markdown': 'x',
+      'profiles/organization/acme/.draft.md': 'x',
+      'profiles/organization/acme/notes.txt': 'x',
+      'profiles/organization/acme/old.md/REVIEW.md': 'x',
+    });
+    expect(loaded.mustItems.size).toBe(0);
+  });
+
+  it('follows a profile directory that is a symbolic link', () => {
+    const elsewhere = tree({ 'REVIEW.md': baseline('acme', `- [SEC-001] MUST: ${RULE}\n`) });
+    const user = tree({ 'profiles/organization/x': '' });
+    symlinkSync(elsewhere, join(user, 'profiles/organization/acme'));
+    expect([...loadBaselines(user, DATE).mustItems]).toEqual(['org/acme:REVIEW.md#SEC-001']);
+  });
+
+  it.each<[string, string, string]>([
+    ['REVIEW.md', baseline('other'), 'CHK-032'],
+    ['REVIEW.md', baseline('acme').replace('version: 1.0.0', 'version: 1'), 'CHK-020'],
+    ['REVIEW.md', 'just notes\n', 'CHK-019'],
+    ['notes.md', 'just notes\n', 'CHK-019'],
+    ['review.md', baseline('acme'), 'CHK-021'],
+    ['REVIEW.MD', baseline('acme'), 'CHK-021'],
+    ['REVIEW.markdown', baseline('acme'), 'CHK-021'],
+  ])('rejects %s, naming it and the failing check (%#)', (name, source, check) => {
+    const error = toolError(() => load({ [`profiles/organization/acme/${name}`]: source }));
+    expect(error.code).toBe('invalid-baseline');
+    expect(error.message).toContain(`org/acme:${name}`);
+    expect(error.message).toContain(check);
+  });
+
+  it('names every invalid baseline, and one that cannot be read', () => {
+    const user = tree({ 'profiles/organization/acme/REVIEW.md': 'x' });
+    symlinkSync(join(user, 'gone'), join(user, 'profiles/organization/acme/SECURITY.md'));
+    const { message } = toolError(() => loadBaselines(user, DATE));
+    expect(message).toContain('org/acme:REVIEW.md');
+    expect(message).toContain('org/acme:SECURITY.md');
+  });
+
+  it('rejects a user root that does not exist', () => {
+    expect(toolError(() => loadBaselines(join(tree(), 'gone'), DATE)).code).toBe('usage');
+  });
+});
+
+describe('CHK-030', () => {
+  const organization = load.bind(null, {
+    [PATH]: baseline('acme', `- [SEC-001] MUST: ${RULE}\n`, record('SEC-004', APPROVED)),
+  });
+
+  function check(
+    source: string,
+    baselines: Baselines | null = organization(),
+    location: Location | null = null,
+  ): CheckResult {
+    const found = checkDocument({
+      ...readDocument('contract', new TextEncoder().encode(source)),
+      evaluationDate: DATE,
+      location,
+      baselines,
+    }).find((c) => c.check === 'CHK-030');
+    if (!found) throw new Error('no result for CHK-030');
+    return found;
+  }
+  const assertions = (source: string): string[] => check(source).violations.map((v) => v.assertion);
+
+  const derived = (ref: string, fields: string[] = ['status: approved']): string =>
+    contract('', record('REV-001', [...fields, `derived_from: { ref: "${ref}", version: 1.0.0 }`]));
+  const ITEM = 'org/acme:REVIEW.md#SEC-004';
+
+  it.each([
+    `- [REV-001] MUST: ${RULE}\n`,
+    `- [REV-001] MUST: Every change is reviewed by a\n  second engineer.\n`,
+  ])('finds a copied rule (%#)', (rules) => {
+    expect(assertions(contract(rules))).toEqual(['copied-rule']);
+  });
+
+  it('takes the keyword as part of the rule', () => {
+    expect(assertions(contract(`- [REV-001] SHOULD: ${RULE}\n`))).toEqual([]);
+  });
+
+  it.each<[string, string[], string[]]>([
+    [ITEM, ['status: approved'], ['copied-item']],
+    [ITEM, ['status: proposed'], ['copied-item']],
+    [ITEM, ['status: approved', 'expires: "2026-12-03"'], ['copied-item']],
+    [ITEM, ['status: approved', 'expires: "2026-12-02"'], []],
+    [ITEM, ['status: revoked'], []],
+    ['org/acme:REVIEW.md#SEC-001', ['status: approved'], ['copied-item']],
+    ['org/acme:REVIEW.md#SEC-0004', ['status: approved'], ['copied-item']],
+    ['org/gone:REVIEW.md#SEC-004', ['status: approved'], []],
+  ])('judges a record derived from %s with %j', (ref, fields, expected) => {
+    expect(assertions(derived(ref, fields))).toEqual(expected);
+  });
+
+  it('does not apply to a user contract or without baselines', () => {
+    const source = contract(`- [REV-001] MUST: ${RULE}\n`);
+    const user: Location = {
+      scope: 'user',
+      profile: null,
+      relative: 'REVIEW.md',
+      token: 'user:REVIEW.md',
+    };
+    expect(check(source, organization(), user).status).toBe('not-applicable');
+    expect(check(source, null).status).toBe('not-applicable');
+  });
+});

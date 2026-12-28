@@ -1,35 +1,30 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { checkDocument, type DocumentInput } from '../src/checks/document.ts';
+import { loadBaselines, type Baselines } from '../src/baselines.ts';
+import { checkDocument, readDocument, type DocumentInput } from '../src/checks/document.ts';
 import { failedChecks, notApplicable } from '../src/checks/result.ts';
-import { parseDocument } from '../src/grammar.ts';
-import { validateSchema } from '../src/schemas.ts';
 import type { CheckResult } from '../src/types.ts';
-import { readYaml } from '../src/yaml.ts';
 import { expectations, fixturesDir } from './expectations.ts';
 
 type Kind = DocumentInput['kind'];
 
-const IDS = [13, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 34].map(
+const IDS = [13, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30, 32, 34].map(
   (n) => `CHK-${String(n).padStart(3, '0')}`,
 );
 const DATE = '2026-12-03';
 
-function input(kind: Kind, bytes: Uint8Array, evaluationDate = DATE): DocumentInput {
-  const parsed = parseDocument(bytes);
-  const front = parsed.frontMatter;
-  const { data, violations } = front
-    ? readYaml(front.text, front.line)
-    : { data: null, violations: [] };
-  return {
-    kind,
-    parsed,
-    data,
-    yaml: violations,
-    schema: validateSchema(kind, data),
-    evaluationDate,
-  };
+const input = (kind: Kind, bytes: Uint8Array, evaluationDate = DATE): DocumentInput => ({
+  ...readDocument(kind, bytes),
+  evaluationDate,
+  location: null,
+  baselines: null,
+});
+
+function contextBaselines(context: string | null, date: string): Baselines | null {
+  return context === null
+    ? null
+    : loadBaselines(join(fixturesDir, 'context', context, 'user'), date);
 }
 
 const run = (kind: Kind, source: string): CheckResult[] =>
@@ -57,11 +52,11 @@ describe.each(documents)('$path', (entry) => {
       readFileSync(join(fixturesDir, entry.path)),
       entry.evaluation_date,
     );
+    given.baselines = contextBaselines(entry.context, entry.evaluation_date);
     expect(given.yaml.length + given.schema.length === 0).toBe(entry.schema_valid);
     const checks = checkDocument(given);
     expect(checks.map((c) => c.check)).toEqual(IDS);
-    // CHK-030 needs a context, which these checks do not take.
-    expect(failedChecks(checks)).toEqual(entry.failed_checks.filter((id) => id !== 'CHK-030'));
+    expect(failedChecks(checks)).toEqual(entry.failed_checks);
   });
 });
 
@@ -109,7 +104,7 @@ describe('checkDocument', () => {
   it('passes a sound document and lists what it does not check', () => {
     const checks = run('contract', contract('- [REV-001] MUST: x\n', record('REV-002')));
     expect(checks.map((c) => c.status)).toEqual(
-      IDS.map((id) => (id === 'CHK-034' ? 'not-applicable' : 'pass')),
+      IDS.map((id) => (['CHK-030', 'CHK-032', 'CHK-034'].includes(id) ? 'not-applicable' : 'pass')),
     );
     expect(byId(checks, 'CHK-021').not_checked).toEqual(['filename', 'placement']);
   });

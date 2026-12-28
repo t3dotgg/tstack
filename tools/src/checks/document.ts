@@ -1,7 +1,10 @@
 // Static checks of an information contract or baseline on its own (core/CONFORMANCE.md
 // section 2.3).
 
-import type { ParsedDocument, RecordBlock } from '../grammar.ts';
+import { basename } from 'node:path/posix';
+import type { Baselines } from '../baselines.ts';
+import { parseDocument, type ParsedDocument, type RecordBlock } from '../grammar.ts';
+import type { Location } from '../location.ts';
 import { RESERVED_CONTRACT_TYPES, RESERVED_ITEM_PREFIX, validateSchema } from '../schemas.ts';
 import type { CheckResult, Violation } from '../types.ts';
 import { readYaml } from '../yaml.ts';
@@ -27,6 +30,20 @@ export interface DocumentInput {
   yaml: Violation[];
   schema: Violation[];
   evaluationDate: string;
+  location: Location | null; // null when the file is under no root
+  baselines: Baselines | null; // null without a user root
+}
+
+type ReadInput = Pick<DocumentInput, 'kind' | 'parsed' | 'data' | 'yaml' | 'schema'>;
+
+/** Reads a file and validates its front matter: the part of the input that the bytes decide. */
+export function readDocument(kind: DocumentInput['kind'], bytes: Uint8Array): ReadInput {
+  const parsed = parseDocument(bytes);
+  const front = parsed.frontMatter;
+  const { data, violations } = front
+    ? readYaml(front.text, front.line)
+    : { data: null, violations: [] };
+  return { kind, parsed, data, yaml: violations, schema: validateSchema(kind, data) };
 }
 
 /** A decision block whose content could be read as a mapping. */
@@ -35,7 +52,7 @@ interface EmbeddedRecord {
   line: number;
 }
 
-function readRecord({ text, line }: RecordBlock): {
+export function readRecord({ text, line }: RecordBlock): {
   record: EmbeddedRecord | null;
   violations: Violation[];
 } {
@@ -97,7 +114,7 @@ function checkItemIds({ rules }: ParsedDocument, records: EmbeddedRecord[]): Vio
 }
 
 /** Whether a record is in force at the date, whatever paths it applies to. Dates are strings. */
-function isEffective({ status, expires }: Mapping, date: string): boolean {
+export function isEffective({ status, expires }: Mapping, date: string): boolean {
   if (status !== 'approved') return false;
   return expires === undefined || (typeof expires === 'string' && expires >= date);
 }
@@ -168,16 +185,66 @@ function checkForce(records: EmbeddedRecord[]): Violation[] {
     );
 }
 
+function checkPlace(
+  kind: DocumentInput['kind'],
+  contract: unknown,
+  { scope, relative }: Location,
+): Violation[] {
+  const found: Violation[] = [];
+  if (typeof contract === 'string') {
+    // Only ASCII letters change case (INFORMATION-CONTRACTS section 4).
+    const expected = `${contract.replace(/[a-z]/g, (letter) => letter.toUpperCase())}.md`;
+    if (basename(relative) !== expected) {
+      found.push(violation('filename', null, `the file of "${contract}" is named ${expected}`));
+    }
+  }
+  const scopes = kind === 'contract' ? ['repository', 'user'] : ['organization', 'team'];
+  if (!scopes.includes(scope) || relative.includes('/')) {
+    const where = kind === 'contract' ? 'the repository or user root' : 'a profile directory';
+    found.push(violation('placement', null, `a ${kind} sits directly in ${where}`));
+  }
+  return found;
+}
+
+/** A record that is history, being decided against or past its date, copies nothing. */
+function isCurrent({ status, expires }: Mapping, date: string): boolean {
+  if (status !== 'proposed' && status !== 'approved') return false;
+  return !(typeof expires === 'string' && expires < date);
+}
+
+function checkCopies(
+  { rules }: ParsedDocument,
+  records: EmbeddedRecord[],
+  { mustItems, mustRules }: Baselines,
+  date: string,
+): Violation[] {
+  const items = new Set([...mustItems].map(itemKey));
+  return [
+    ...rules
+      .filter(({ keyword, text }) => mustRules.has(`${keyword}: ${text}`))
+      .map(({ id, line }) =>
+        violation('copied-rule', null, `"${id}" repeats an organization rule`, line),
+      ),
+    ...records.flatMap(({ value, line }) => {
+      const source = value['derived_from'];
+      const ref = isMapping(source) ? source['ref'] : undefined;
+      return typeof ref === 'string' && items.has(itemKey(ref)) && isCurrent(value, date)
+        ? [violation('copied-item', '/derived_from/ref', `"${ref}" is a must item`, line)]
+        : [];
+    }),
+  ];
+}
+
 /**
  * The document checks this tool implements, one result each, in ascending order. `data`, `yaml`
  * and `schema` are what reading and validating the front matter reported.
  */
 export function checkDocument(input: DocumentInput): CheckResult[] {
-  const { kind, parsed, yaml, schema, evaluationDate } = input;
+  const { kind, parsed, yaml, schema, evaluationDate, location, baselines } = input;
   const data = isMapping(input.data) ? input.data : {};
   const version = taggedVersion(data, kind);
   const incompatible = isIncompatible(version);
-  const located = parsed.frontMatter !== null;
+  const hasFrontMatter = parsed.frontMatter !== null;
 
   const run = (
     check: string,
@@ -189,7 +256,7 @@ export function checkDocument(input: DocumentInput): CheckResult[] {
 
   // A missing front matter fails CHK-020 even if the caller had nothing to validate.
   const missing =
-    located || yaml.length || schema.length
+    hasFrontMatter || yaml.length || schema.length
       ? []
       : [violation('schema', null, 'the document has no front matter')];
 
@@ -203,20 +270,37 @@ export function checkDocument(input: DocumentInput): CheckResult[] {
     syntaxCheck('CHK-020', yaml, [...schema, ...missing], incompatible),
     run(
       'CHK-021',
-      located,
-      () =>
-        typeof contract === 'string' && RESERVED_CONTRACT_TYPES.has(contract)
+      hasFrontMatter,
+      () => [
+        ...(typeof contract === 'string' && RESERVED_CONTRACT_TYPES.has(contract)
           ? [violation('reserved-type', '/contract', `"${contract}" is a reserved contract type`)]
-          : [],
-      ['filename', 'placement'],
+          : []),
+        ...(location ? checkPlace(kind, contract, location) : []),
+      ],
+      location ? [] : ['filename', 'placement'],
     ),
-    run('CHK-022', located, () => checkHeadings(input)),
-    run('CHK-023', located, () => parsed.labelViolations),
-    run('CHK-024', located, () => checkItemIds(parsed, records)),
-    run('CHK-025', located, () => blocks.flatMap((b) => b.violations)),
-    run('CHK-026', located, () => checkRecordTopics(records, contract, evaluationDate)),
-    run('CHK-027', located, () => records.flatMap(({ value, line }) => checkOptions(value, line))),
-    run('CHK-028', located, () => checkSupersession(records)),
-    run('CHK-034', located && kind === 'baseline', () => checkForce(records)),
+    run('CHK-022', hasFrontMatter, () => checkHeadings(input)),
+    run('CHK-023', hasFrontMatter, () => parsed.labelViolations),
+    run('CHK-024', hasFrontMatter, () => checkItemIds(parsed, records)),
+    run('CHK-025', hasFrontMatter, () => blocks.flatMap((b) => b.violations)),
+    run('CHK-026', hasFrontMatter, () => checkRecordTopics(records, contract, evaluationDate)),
+    run('CHK-027', hasFrontMatter, () =>
+      records.flatMap(({ value, line }) => checkOptions(value, line)),
+    ),
+    run('CHK-028', hasFrontMatter, () => checkSupersession(records)),
+    run(
+      'CHK-030',
+      hasFrontMatter && kind === 'contract' && baselines !== null && location?.scope !== 'user',
+      () => (baselines ? checkCopies(parsed, records, baselines, evaluationDate) : []),
+    ),
+    run(
+      'CHK-032',
+      hasFrontMatter && kind === 'baseline' && typeof location?.profile === 'string',
+      () =>
+        typeof data['profile'] === 'string' && data['profile'] !== location?.profile
+          ? [violation('profile', '/profile', `"${data['profile']}" is not the directory name`)]
+          : [],
+    ),
+    run('CHK-034', hasFrontMatter && kind === 'baseline', () => checkForce(records)),
   ];
 }
