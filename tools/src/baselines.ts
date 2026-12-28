@@ -4,6 +4,7 @@ import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, parse } from 'node:path';
 import { checkDocument, isEffective, readDocument, readRecord } from './checks/document.ts';
 import { ToolError } from './errors.ts';
+import { isMarkdown } from './grammar.ts';
 import { inside, location, type ResolvedRoots } from './location.ts';
 import { RESERVED_CONTRACT_TYPES } from './schemas.ts';
 
@@ -15,11 +16,7 @@ export interface Baselines {
 const isMust = (keyword: string): boolean => keyword === 'MUST' || keyword === 'MUST NOT';
 
 function isBaselineName(name: string): boolean {
-  const { name: stem, ext } = parse(name);
-  return (
-    ['.md', '.markdown'].includes(ext.toLowerCase()) &&
-    !RESERVED_CONTRACT_TYPES.has(stem.toLowerCase())
-  );
+  return isMarkdown(name) && !RESERVED_CONTRACT_TYPES.has(parse(name).name.toLowerCase());
 }
 
 /** The `user:` tokens of the files outside every profile (KNOWLEDGE-RESOLUTION 3.2 rule 6). */

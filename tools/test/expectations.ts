@@ -9,6 +9,7 @@ export interface Expectation {
   schema_valid: boolean;
   failed_checks: string[];
   evaluation_date: string;
+  expected_error?: { pointer: string; keyword: string }; // never asserted
 }
 
 export const fixturesDir = resolve(import.meta.dirname, '../../schemas/fixtures');

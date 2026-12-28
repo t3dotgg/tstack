@@ -1,12 +1,7 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { loadBaselines, type Baselines } from '../src/baselines.ts';
 import { checkDocument, readDocument, type DocumentInput } from '../src/checks/document.ts';
-import { resolveRoots } from '../src/location.ts';
 import { failedChecks, notApplicable } from '../src/checks/result.ts';
 import type { CheckResult } from '../src/types.ts';
-import { expectations, fixturesDir } from './expectations.ts';
 
 type Kind = DocumentInput['kind'];
 
@@ -22,12 +17,6 @@ const input = (kind: Kind, bytes: Uint8Array, evaluationDate = DATE): DocumentIn
   baselines: null,
 });
 
-function contextBaselines(context: string | null, date: string): Baselines | null {
-  if (context === null) return null;
-  const userRoot = join(fixturesDir, 'context', context, 'user');
-  return loadBaselines(resolveRoots({ repoRoot: null, userRoot }), date);
-}
-
 const run = (kind: Kind, source: string): CheckResult[] =>
   checkDocument(input(kind, new TextEncoder().encode(source)));
 
@@ -39,27 +28,6 @@ function byId(checks: CheckResult[], id: string): CheckResult {
 
 const assertions = (checks: CheckResult[], id: string): string[] =>
   byId(checks, id).violations.map((v) => v.assertion);
-
-const documents = expectations.filter((e) => e.schema === 'contract' || e.schema === 'baseline');
-
-it('has the 42 contract and baseline fixtures', () => {
-  expect(documents).toHaveLength(42);
-});
-
-describe.each(documents)('$path', (entry) => {
-  it('fails exactly the listed checks', () => {
-    const given = input(
-      entry.schema as Kind,
-      readFileSync(join(fixturesDir, entry.path)),
-      entry.evaluation_date,
-    );
-    given.baselines = contextBaselines(entry.context, entry.evaluation_date);
-    expect(given.yaml.length + given.schema.length === 0).toBe(entry.schema_valid);
-    const checks = checkDocument(given);
-    expect(checks.map((c) => c.check)).toEqual(IDS);
-    expect(failedChecks(checks)).toEqual(entry.failed_checks);
-  });
-});
 
 const front = (lines: string[]): string => ['---', ...lines, '---', ''].join('\n');
 

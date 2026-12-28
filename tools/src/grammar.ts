@@ -1,3 +1,4 @@
+import { extname } from 'node:path';
 import type { Violation } from './types.ts';
 
 export interface Heading {
@@ -25,7 +26,8 @@ export interface ParsedDocument {
   labelViolations: Violation[]; // CHK-023
 }
 
-// The patterns of core/INFORMATION-CONTRACTS.md section 2, which no file in schemas/ defines.
+// The patterns of core/INFORMATION-CONTRACTS.md section 2. schemas/ defines only one of them,
+// that of the item id (common.schema.json), which RULE_LINE carries as section 2.4 spells it.
 // `[^]` rather than `.`: a U+2028 in a line must not hide a heading or a list item.
 const HEADING = /^(#{1,6}) ([^]*)$/;
 const DECISION_OPENING = /^(`{3,})patstack-decision *$/;
@@ -56,6 +58,10 @@ const violation = (assertion: string, message: string, line: number | null): Vio
   line,
   pointer: null,
 });
+
+/** Whether the name is that of a Markdown file, in any letter case. */
+export const isMarkdown = (path: string): boolean =>
+  ['.md', '.markdown'].includes(extname(path).toLowerCase());
 
 const closes = (line: string, marker: string): boolean => {
   const run = line.replace(/ +$/, '');

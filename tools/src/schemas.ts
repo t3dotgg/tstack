@@ -59,7 +59,8 @@ function reservedTopicPrefix(): RegExp {
 /** Matches the topics no manifest declares. */
 export const RESERVED_TOPIC_PREFIX = reservedTopicPrefix();
 
-const ajv = new Ajv2020({ allErrors: true, strict: true, strictRequired: false });
+// `verbose` puts the failing part of the schema on each error.
+const ajv = new Ajv2020({ allErrors: true, strict: true, strictRequired: false, verbose: true });
 ajv.addSchema([
   common,
   ...['baseline', 'contract', 'decision-record', 'run-report', 'skill-manifest'].map(load),
@@ -81,7 +82,20 @@ const validators: Record<Kind, ValidateFunction> = {
 export const escapeSegment = (key: string): string =>
   key.replaceAll('~', '~0').replaceAll('/', '~1');
 
-function toViolation({ keyword, instancePath, params, message }: ErrorObject): Violation {
+/** What is wrong with the value, where the library's own words would not say. */
+function explain({ keyword, params, message, schema, schemaPath }: ErrorObject): string {
+  if (keyword === 'enum') {
+    const allowed = params['allowedValues'] as unknown[];
+    return `must be one of ${allowed.map((value) => JSON.stringify(value)).join(', ')}`;
+  }
+  if (keyword === 'not') {
+    return `must not match ${JSON.stringify(schema)} (schema ${schemaPath})`;
+  }
+  return message ?? `fails ${keyword}`;
+}
+
+function toViolation(error: ErrorObject): Violation {
+  const { keyword, instancePath, params } = error;
   const unknownKey = keyword === 'additionalProperties';
   const pointer = unknownKey
     ? `${instancePath}/${escapeSegment(String(params['additionalProperty']))}`
@@ -90,7 +104,7 @@ function toViolation({ keyword, instancePath, params, message }: ErrorObject): V
     assertion: unknownKey ? 'unknown-key' : 'schema',
     message: unknownKey
       ? `unknown key ${pointer}`
-      : `${pointer || 'the document'} ${message ?? `fails ${keyword}`}`,
+      : `${pointer || 'the document'} ${explain(error)}`,
     line: null,
     pointer,
   };
@@ -99,7 +113,9 @@ function toViolation({ keyword, instancePath, params, message }: ErrorObject): V
 /** Validates parsed data against the core schema of its kind. An empty result means valid. */
 export function validateSchema(kind: Kind, data: unknown): Violation[] {
   const validate = validators[kind];
-  return validate(data) ? [] : (validate.errors ?? []).map(toViolation);
+  if (validate(data)) return [];
+  // An "if" error only says that a branch failed; the errors of the branch say how.
+  return (validate.errors ?? []).filter((error) => error.keyword !== 'if').map(toViolation);
 }
 
 /** The `patstack: <kind>/<MAJOR.MINOR>` tag as written, or `null`. The kind may be unsupported. */

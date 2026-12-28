@@ -44,9 +44,11 @@ function isCalendarDate(value: string): boolean {
 }
 
 function parse(argv: string[]) {
+  let parsed;
   try {
-    return parseArgs({
+    parsed = parseArgs({
       args: argv,
+      tokens: true,
       allowPositionals: true,
       options: {
         'evaluation-date': { type: 'string' },
@@ -58,6 +60,11 @@ function parse(argv: string[]) {
   } catch (error) {
     throw usage(error instanceof Error ? error.message : String(error));
   }
+  // The last value would win in silence, and could turn a failure into a pass.
+  const names = parsed.tokens.flatMap((token) => (token.kind === 'option' ? [token.name] : []));
+  const repeated = names.find((name, index) => names.indexOf(name) !== index);
+  if (repeated !== undefined) throw usage(`--${repeated} is given more than once`);
+  return parsed;
 }
 
 function readArguments(argv: string[]): Arguments {

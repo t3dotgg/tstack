@@ -13,6 +13,10 @@ try {
     output: { tool: 'patstack validate', error: { code: 'internal', message } },
   };
 }
-process.stdout.write(`${JSON.stringify(outcome.output, null, 2)}\n`);
 // Not `process.exit`, which would cut piped output off.
 process.exitCode = outcome.exitCode;
+// A reader that closed the pipe got no result: not exit 1, which means violations.
+process.stdout.on('error', () => {
+  process.exitCode = 2;
+});
+process.stdout.write(`${JSON.stringify(outcome.output, null, 2)}\n`);

@@ -31,7 +31,14 @@ export function readYaml(text: string, firstLine = 1): YamlResult {
   const offsetOf = (node: unknown): number | undefined =>
     isNode(node) ? node.range?.[0] : undefined;
 
-  for (const error of doc.errors) report('yaml-syntax', error.message, error.pos[0]);
+  for (const { code, message, pos } of doc.errors) {
+    // The library's message for this one is advice to its caller, not to the file's author.
+    const text =
+      code === 'MULTIPLE_DOCS'
+        ? 'there is more than one YAML document here; only one is allowed'
+        : message;
+    report('yaml-syntax', text, pos[0]);
+  }
   if (!isMap(doc.contents)) {
     report('yaml-mapping', 'the document must be a mapping', offsetOf(doc.contents));
   }

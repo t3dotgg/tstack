@@ -1,14 +1,13 @@
 // Runs the checks that apply to one file.
 
 import { readFileSync, statSync } from 'node:fs';
-import { extname } from 'node:path';
 import type { Baselines } from './baselines.ts';
 import { isIncompatible, taggedVersion } from './checks/data.ts';
-import { checkDocument, readDocument } from './checks/document.ts';
+import { checkDocument, isCompared, readDocument } from './checks/document.ts';
 import { checkManifest } from './checks/manifest.ts';
 import { checkStandaloneRecord } from './checks/record.ts';
 import { ToolError } from './errors.ts';
-import { parseDocument } from './grammar.ts';
+import { isMarkdown, parseDocument } from './grammar.ts';
 import { locate, type Location, type ResolvedRoots } from './location.ts';
 import { readTag, validateSchema } from './schemas.ts';
 import type { CheckResult, DocumentResult, Kind, Violation } from './types.ts';
@@ -48,7 +47,7 @@ function readFrontMatter(bytes: Uint8Array): YamlResult {
 
 /** For a file whose kind does not settle how it is read: a record, or a kind still unknown. */
 const readByExtension = (path: string, bytes: Uint8Array): YamlResult =>
-  extname(path) === '.md' ? readFrontMatter(bytes) : readWhole(bytes);
+  isMarkdown(path) ? readFrontMatter(bytes) : readWhole(bytes);
 
 function inferKind(path: string, bytes: Uint8Array): Kind {
   const tag = readTag(readByExtension(path, bytes).data);
@@ -97,7 +96,7 @@ function check(
   if (kind === 'contract' || kind === 'baseline') {
     const document = readDocument(kind, bytes);
     // Loaded only where CHK-030 applies: a broken baseline must not hide what is wrong with it.
-    const compared = kind === 'contract' && place?.scope !== 'user';
+    const compared = isCompared({ ...document, location: place });
     const checks = checkDocument({
       ...document,
       evaluationDate,

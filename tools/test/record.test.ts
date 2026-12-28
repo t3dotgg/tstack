@@ -6,7 +6,7 @@ import { failedChecks, notApplicable } from '../src/checks/result.ts';
 import { validateSchema } from '../src/schemas.ts';
 import type { CheckResult, Violation } from '../src/types.ts';
 import { readYaml } from '../src/yaml.ts';
-import { expectations, fixturesDir } from './expectations.ts';
+import { fixturesDir } from './expectations.ts';
 
 const IDS = ['CHK-013', 'CHK-025', 'CHK-027'];
 
@@ -21,23 +21,6 @@ const byId = (checks: CheckResult[], id: string): CheckResult => {
   if (!found) throw new Error(`no result for ${id}`);
   return found;
 };
-
-const records = expectations.filter((e) => e.schema === 'decision-record');
-
-it('has the 24 decision record fixtures', () => {
-  expect(records).toHaveLength(24);
-});
-
-describe.each(records)('$path', ({ path, schema_valid, failed_checks }) => {
-  it('fails exactly the listed checks', () => {
-    const { data, violations } = readYaml(readFileSync(join(fixturesDir, path), 'utf8'));
-    const schema = validateSchema('decision-record', data);
-    expect(violations.length + schema.length === 0).toBe(schema_valid);
-    const checks = checkStandaloneRecord(data, violations, schema);
-    expect(checks.map((c) => c.check)).toEqual(IDS);
-    expect(failedChecks(checks)).toEqual(failed_checks);
-  });
-});
 
 describe('checkOptions', () => {
   const choice = (fields: Record<string, unknown>) => ({

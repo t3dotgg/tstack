@@ -6,7 +6,7 @@ import { failedChecks, notApplicable, result } from '../src/checks/result.ts';
 import { validateSchema } from '../src/schemas.ts';
 import type { CheckResult, Violation } from '../src/types.ts';
 import { readYaml } from '../src/yaml.ts';
-import { expectations, fixturesDir } from './expectations.ts';
+import { fixturesDir } from './expectations.ts';
 
 const IDS = [2, 4, 5, 6, 9, 11, 14, 16].map((n) => `CHK-${String(n).padStart(3, '0')}`);
 
@@ -79,24 +79,10 @@ describe('check results', () => {
   });
 });
 
-const manifests = expectations.filter((e) => e.schema === 'skill-manifest');
-
-it('has the 19 manifest fixtures', () => {
-  expect(manifests).toHaveLength(19);
-});
-
-describe.each(manifests)('$path', ({ path, failed_checks }) => {
-  it('fails exactly the listed checks', () => {
-    const { data, violations } = readFixture(path);
-    const checks = check(data, violations);
-    expect(checks.map((c) => c.check)).toEqual(IDS);
-    expect(failedChecks(checks)).toEqual(failed_checks);
-  });
-});
-
 describe('checkManifest', () => {
   it('passes the unchanged manifest and lists what it does not check', () => {
     const checks = mutated(() => {});
+    expect(checks.map((c) => c.check)).toEqual(IDS);
     expect(checks.map((c) => c.status)).toEqual(IDS.map(() => 'pass'));
     expect(Object.fromEntries(checks.map((c) => [c.check, c.not_checked]))).toEqual({
       'CHK-002': [],

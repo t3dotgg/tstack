@@ -32,7 +32,9 @@ const TOKEN_ROOTS = { repository: 'repo', user: 'user', organization: 'org', tea
 
 export function location(scope: Location['scope'], profile: string | null, path: string): Location {
   const root = profile === null ? TOKEN_ROOTS[scope] : `${TOKEN_ROOTS[scope]}/${profile}`;
-  return { scope, profile, relative: path, token: `${root}:${path}` };
+  // A character a path token cannot hold is written as `_` (KNOWLEDGE-RESOLUTION 3.2 rule 7).
+  const written = path.replace(/[^A-Za-z0-9._/-]|^-/gu, '_');
+  return { scope, profile, relative: path, token: `${root}:${written}` };
 }
 
 /** The real path of a root, with the letter case on disk. */
@@ -124,6 +126,8 @@ function storedName(dir: string, typed: string): string {
  * under no root.
  */
 export function locate(file: string, { repo, user, profiles }: ResolvedRoots): Location | null {
+  // Without a root there is no place, and no reason to list the file's directory.
+  if (repo === null && user === null) return null;
   const dir = realpathSync.native(dirname(file));
   const name = storedName(dir, basename(file));
   const under = (root: string): string | null => {

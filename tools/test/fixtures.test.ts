@@ -9,6 +9,7 @@ import { resolveRoots } from '../src/location.ts';
 import type { DocumentResult, Kind } from '../src/types.ts';
 import { validateFile } from '../src/validate.ts';
 import { expectations, fixturesDir, type Expectation } from './expectations.ts';
+import { toolError } from './tree.ts';
 
 // Too broken to say what they are: the command needs `--kind` for these.
 const WITHOUT_A_TAG = [
@@ -47,11 +48,17 @@ describe.each(documents)('$path', (entry) => {
     expect(outcome(validate(entry, entry.schema as Kind))).toEqual(expected);
   });
 
-  it.skipIf(WITHOUT_A_TAG.includes(entry.path))('gives it with the kind inferred', () => {
-    const found = validate(entry, null);
-    expect(found.kind).toBe(entry.schema);
-    expect(outcome(found)).toEqual(expected);
-  });
+  if (WITHOUT_A_TAG.includes(entry.path)) {
+    it('cannot have its kind inferred', () => {
+      expect(toolError(() => validate(entry, null)).code).toBe('unknown-kind');
+    });
+  } else {
+    it('gives it with the kind inferred', () => {
+      const found = validate(entry, null);
+      expect(found.kind).toBe(entry.schema);
+      expect(outcome(found)).toEqual(expected);
+    });
+  }
 });
 
 it('has one entry for each fixture, and every context an entry names (CHK-063)', () => {

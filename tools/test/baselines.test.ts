@@ -5,6 +5,8 @@ import { loadBaselines, type Baselines } from '../src/baselines.ts';
 import { checkDocument, readDocument } from '../src/checks/document.ts';
 import { locate, resolveRoots, type Location } from '../src/location.ts';
 import type { CheckResult } from '../src/types.ts';
+import { validateFile } from '../src/validate.ts';
+import { notApplicable } from '../src/checks/result.ts';
 import { baseline, contract, link, record, toolError, tree } from './tree.ts';
 
 const DATE = '2026-12-03';
@@ -81,7 +83,7 @@ describe('loadBaselines', () => {
         const files = { ...others, [`profiles/organization/${name}`]: 'never read' };
         const error = toolError(() => load(files));
         expect(error.code).toBe('invalid-baseline');
-        expect(error.message).toContain(`user:profiles/organization/${name}`);
+        expect(error.message).toContain(`user:profiles/organization/${name.replace(' ', '_')}`);
         expect(error.message).not.toContain('CHK-');
       }
     },
@@ -267,4 +269,57 @@ describe('CHK-030', () => {
     expect(check(source, organization(), user).status).toBe('not-applicable');
     expect(check(source, null).status).toBe('not-applicable');
   });
+});
+
+describe('where CHK-030 applies', () => {
+  const user = () => tree({ [PATH]: baseline('acme', `- [SEC-001] MUST: ${RULE}\n`) });
+  const chk030 = (source: string, root: string, file: string) =>
+    validateFile(join(root, file), {
+      evaluationDate: DATE,
+      kind: 'contract',
+      roots: resolveRoots({ repoRoot: null, userRoot: user() }),
+      baselines: () => {
+        throw new Error('the baselines were loaded');
+      },
+    }).checks.find((c) => c.check === 'CHK-030');
+
+  it('reports the references it never resolves', () => {
+    const roots = resolveRoots({ repoRoot: null, userRoot: user() });
+    const derived = record('REV-001', [
+      'status: approved',
+      'derived_from: { ref: "org/ghost:REVIEW.md#SEC-009", version: 1.0.0 }',
+    ]);
+    const found = checkDocument({
+      ...readDocument('contract', new TextEncoder().encode(contract('', derived))),
+      evaluationDate: DATE,
+      location: null,
+      baselines: loadBaselines(roots, DATE),
+    }).find((c) => c.check === 'CHK-030');
+    expect(found).toMatchObject({ status: 'pass', not_checked: ['derived-from-resolution'] });
+  });
+
+  it.each([
+    ['without front matter', '## Rules\n'],
+    ['of another core version', contract().replace('contract/0.1', 'contract/0.2')],
+  ])('loads no baseline for a contract %s', (_, source) => {
+    const root = tree({ 'REVIEW.md': source });
+    expect(chk030(source, root, 'REVIEW.md')?.status).toBe('not-applicable');
+  });
+
+  it.each(['profiles/organization/acme/REVIEW.md', 'profiles/team/web/REVIEW.md', 'REVIEW.md'])(
+    'loads no baseline for a contract at %s of the user root',
+    (path) => {
+      const root = tree({ [path]: contract() });
+      const roots = resolveRoots({ repoRoot: null, userRoot: root });
+      const found = validateFile(join(root, path), {
+        evaluationDate: DATE,
+        kind: null,
+        roots,
+        baselines: () => {
+          throw new Error('the baselines were loaded');
+        },
+      });
+      expect(found.checks.find((c) => c.check === 'CHK-030')).toEqual(notApplicable('CHK-030'));
+    },
+  );
 });

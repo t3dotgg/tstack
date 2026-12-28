@@ -4,6 +4,8 @@ import { describe, expect, it } from 'vitest';
 import { CORE_VERSION, readTag, RESERVED_CONTRACT_TYPES, validateSchema } from '../src/schemas.ts';
 import { readYaml } from '../src/yaml.ts';
 import { expectations, fixturesDir } from './expectations.ts';
+import { readDocument } from '../src/checks/document.ts';
+import type { Kind } from '../src/types.ts';
 
 const proposed = { patstack: 'contract/0.1', contract: 'review', status: 'proposed' };
 
@@ -81,23 +83,39 @@ describe('readTag', () => {
   });
 });
 
-const fixtures = expectations.filter(
-  (e) =>
-    (e.schema === 'skill-manifest' || e.schema === 'decision-record') &&
-    /\.(yaml|json)$/.test(e.path),
-);
+const messages = (data: unknown): string[] =>
+  validateSchema('contract', data).map((v) => v.message);
 
-describe('schema fixtures', () => {
-  it('include both kinds', () => {
-    expect(new Set(fixtures.map((e) => e.schema))).toEqual(
-      new Set(['skill-manifest', 'decision-record']),
+describe('schema messages', () => {
+  it('lists the values an enumeration allows', () => {
+    expect(messages({ ...proposed, status: 'accepted' })).toContain(
+      '/status must be one of "proposed", "approved"',
     );
   });
 
-  it.each(fixtures)('$path has the expected schema_valid', (fixture) => {
-    const { data, violations } = readYaml(readFileSync(join(fixturesDir, fixture.path), 'utf8'));
-    const kind = fixture.schema as 'skill-manifest' | 'decision-record';
-    const all = [...violations, ...validateSchema(kind, data)];
-    expect(all.length === 0, JSON.stringify(all)).toBe(fixture.schema_valid);
+  it('shows what is forbidden, and where the schema says so', () => {
+    expect(messages({ ...proposed, approved_by: 'Jane Doe' })).toEqual([
+      'the document must not match {"anyOf":[{"required":["approved_by"]},' +
+        '{"required":["approved_on"]}]} (schema #/else/not)',
+    ]);
   });
+
+  it('says of two YAML documents what their author can do', () => {
+    expect(readYaml('a: 1\n...\nb: 2\n').violations.map((v) => v.message)).toEqual([
+      'there is more than one YAML document here; only one is allowed',
+    ]);
+  });
+});
+
+// Dropping the "if" errors must never leave a broken document without a violation.
+const rejected = expectations.filter((e) => e.expected_error && e.schema !== 'run-report');
+
+it.each(rejected)('still names what the schema rejects in $path', ({ path, schema }) => {
+  const bytes = readFileSync(join(fixturesDir, path));
+  const found =
+    schema === 'contract' || schema === 'baseline'
+      ? readDocument(schema, bytes).schema
+      : validateSchema(schema as Kind, readYaml(bytes.toString('utf8')).data);
+  expect(found).not.toEqual([]);
+  expect(found.filter((v) => /"(if|then|else)" schema/.test(v.message))).toEqual([]);
 });

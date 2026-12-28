@@ -1,4 +1,4 @@
-import { existsSync, realpathSync, symlinkSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { checkDocument, readDocument } from '../src/checks/document.ts';
@@ -95,6 +95,36 @@ describe('locate', () => {
       expect(error.message).toContain(root);
     }
   });
+});
+
+describe('the token of a file with an awkward name', () => {
+  const { $defs } = JSON.parse(
+    readFileSync(join(import.meta.dirname, '../../schemas/common.schema.json'), 'utf8'),
+  ) as { $defs: { 'path-token': { pattern: string } } };
+  const pattern = new RegExp($defs['path-token'].pattern, 'u');
+
+  it.each([
+    ['my docs/patstack.yaml', 'repo:my_docs/patstack.yaml'],
+    ['-draft/a+b (1).md', 'repo:_draft/a_b__1_.md'],
+    ['caf\u00e9/\u{1f600}#:.md', 'repo:caf_/___.md'],
+    ['.github/A-b_c.md', 'repo:.github/A-b_c.md'],
+  ])('writes %j as %s', (path, token) => {
+    const repo = tree({ [path]: '' });
+    const found = place(join(repo, path), repoOnly(repo));
+    expect(found).toMatchObject({ token, relative: path });
+    expect(found?.token).toMatch(pattern);
+  });
+});
+
+// Permissions do not bind the superuser.
+it.skipIf(process.getuid?.() === 0)('lists no directory when there is no root', () => {
+  const dir = tree({ 'closed/REVIEW.md': '' });
+  chmodSync(join(dir, 'closed'), 0o100);
+  try {
+    expect(place(join(dir, 'closed/REVIEW.md'), { repoRoot: null, userRoot: null })).toBeNull();
+  } finally {
+    chmodSync(join(dir, 'closed'), 0o700);
+  }
 });
 
 describe('resolveRoots', () => {

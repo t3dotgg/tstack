@@ -31,7 +31,7 @@ export interface DocumentInput {
   schema: Violation[];
   evaluationDate: string;
   location: Location | null; // null when the file is under no root
-  baselines: Baselines | null; // null without a user root
+  baselines: Baselines | null; // null without a user root or an organization baseline, or unused
 }
 
 type ReadInput = Pick<DocumentInput, 'kind' | 'parsed' | 'data' | 'yaml' | 'schema'>;
@@ -236,6 +236,24 @@ function checkCopies(
 }
 
 /**
+ * Whether CHK-030 applies to the document, given baselines to compare with: a contract of the
+ * repository, or under no root, that can be read. They are loaded for no other.
+ */
+export function isCompared({
+  kind,
+  parsed,
+  data,
+  location,
+}: Pick<DocumentInput, 'kind' | 'parsed' | 'data' | 'location'>): boolean {
+  return (
+    kind === 'contract' &&
+    (location === null || location.scope === 'repository') &&
+    parsed.frontMatter !== null &&
+    !isIncompatible(taggedVersion(data, kind))
+  );
+}
+
+/**
  * The document checks this tool implements, one result each, in ascending order. `data`, `yaml`
  * and `schema` are what reading and validating the front matter reported.
  */
@@ -290,8 +308,9 @@ export function checkDocument(input: DocumentInput): CheckResult[] {
     run('CHK-028', hasFrontMatter, () => checkSupersession(records)),
     run(
       'CHK-030',
-      hasFrontMatter && kind === 'contract' && baselines !== null && location?.scope !== 'user',
+      baselines !== null && isCompared(input),
       () => (baselines ? checkCopies(parsed, records, baselines, evaluationDate) : []),
+      ['derived-from-resolution'],
     ),
     run(
       'CHK-032',

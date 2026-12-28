@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn as spawnProcess, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -102,6 +102,27 @@ describe('patstack validate', () => {
     });
   });
 
+  it.each(['--evaluation-date', '--kind', '--repo-root', '--user-root'])(
+    'refuses %s given twice, and names it',
+    (option) => {
+      const value = { '--evaluation-date': '2026-12-28', '--kind': 'contract' }[option] ?? tree();
+      const base = option === '--evaluation-date' ? [] : DATE;
+      const { status, output } = validate(VALID, ...base, option, value, `${option}=${value}`);
+      expect(status).toBe(2);
+      expect(output.error?.code).toBe('usage');
+      expect(output.error?.message).toContain(`${option} is given more than once`);
+    },
+  );
+
+  it('exits 2 without a word when its output is closed', async () => {
+    const child = spawnProcess(process.execPath, [cli, 'validate', INVALID, ...DATE]);
+    child.stdout.destroy();
+    let stderr = '';
+    child.stderr.on('data', (chunk) => (stderr += String(chunk)));
+    const status = await new Promise((done) => child.on('close', done));
+    expect({ status, stderr }).toEqual({ status: 2, stderr: '' });
+  });
+
   it('accepts 29 February of a leap year only', () => {
     expect(validate(VALID, '--evaluation-date', '2028-02-29').status).toBe(0);
     expect(validate(VALID, '--evaluation-date', '2027-02-29').status).toBe(2);
@@ -193,6 +214,17 @@ describe('patstack validate', () => {
     expect(output.documents?.[0]?.schema_valid).toBe(expected);
   });
 
+  it.each(['.MD', '.markdown', '.Markdown'])(
+    'reads a record named *%s by its front matter',
+    (ext) => {
+      const source = readFileSync(join(repoDir, 'docs/adr/0001-licence.md'), 'utf8');
+      const dir = tree({ [`record${ext}`]: source });
+      const { status, output } = validate(join(dir, `record${ext}`), ...DATE);
+      expect(status).toBe(0);
+      expect(output.documents?.[0]?.kind).toBe('decision-record');
+    },
+  );
+
   it('shows what is wrong with a broken baseline, and compares nothing with it', () => {
     const user = tree({
       'profiles/organization/acme/REVIEW.md': baseline('acme', '- [SEC-1] MUST: x'),
@@ -208,6 +240,14 @@ describe('patstack validate', () => {
     expect(other.status).toBe(2);
     expect(other.output.error?.code).toBe('invalid-baseline');
     expect(other.output.error?.message).toContain('CHK-023');
+  });
+
+  it('validates a broken baseline that is tagged a contract', () => {
+    const user = tree({ 'profiles/organization/acme/REVIEW.md': contract('- [SEC-1] MUST: x') });
+    const broken = join(user, 'profiles/organization/acme/REVIEW.md');
+    const { status, output } = validate(broken, '--user-root', user, ...DATE);
+    expect(status).toBe(1);
+    expect(failing(output)).toEqual(['CHK-021', 'CHK-023']);
   });
 
   // Permissions do not bind the superuser.
@@ -226,6 +266,13 @@ describe('patstack validate', () => {
   });
 
   const COPIED = join(fixturesDir, 'invalid/contract/010-copied-mandatory.md');
+
+  it('fails a copied mandatory rule against its context', () => {
+    const user = join(fixturesDir, 'context/org-acme-eng/user');
+    const { status, output } = validate(COPIED, '--user-root', user, ...DATE);
+    expect(status).toBe(1);
+    expect(failing(output)).toEqual(['CHK-030']);
+  });
 
   it('does not pass a comparison with no organization baseline', () => {
     const { status, output } = validate(COPIED, '--user-root', tree(), ...DATE);
