@@ -922,6 +922,20 @@
     "description": "A rule label in a paragraph, where it starts no list item."
   },
   {
+    "path": "invalid/contract/031-number-alone-on-a-line.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-019"
+    ],
+    "requirements": [
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A wrapped line that holds only a number and a period is a list marker, which cuts the rule above it short."
+  },
+  {
     "path": "valid/baseline/001-organization-review.md",
     "schema": "baseline",
     "context": null,

@@ -33,8 +33,9 @@ const HEADING = /^(#{1,6}) ([^]*)$/;
 const DECISION_OPENING = /^(`{3,})patstack-decision *$/;
 const FENCE = /^(?:`{3,}|~{3,})/;
 const INLINE_CODE = /^(`{3,})(?!`)[^]*?(?<!`)\1(?!`)/; // "```x``` is code" opens no block
-const DECISION_PREFIX = /^(?:[\s>]|(?:[-*+]|\d{1,9}[.)]|\[[ xX]\])\s)*/;
-const RESEMBLES_DECISION = /(?:^|\s)(?:patstack|[^\s=]*decision)/i;
+const FENCE_PREFIX = /^(?:[\s>]|[-*+]|\d{1,9}[.)]|\[[ xX]\])*/;
+const QUOTED = /"[^"]*"|'[^']*'/g;
+const RESEMBLES_DECISION = /(?:^|\s)(?:patstack|[^\s=/]*decision(?!\S))/i;
 const LIST_MARKER =
   /^([ \t]*)(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:[-*+]|\d{1,9}[.)])(?:[ \t]+([^ \t][^]*)|[ \t]*)$/;
 const BREAK = /^[ \t]*([-*])(?:[ \t]*\1){2,}[ \t]*$/;
@@ -52,11 +53,14 @@ interface Fence {
   line: number;
   content: string[] | null; // collected for a decision record only
 }
-interface Item {
-  lines: string[];
-  isBreak: boolean; // "- - -" separates items, as "---" does
+/** A list item or a paragraph of `## Rules`. */
+interface Block {
+  isItem: boolean;
+  lines: string[]; // trimmed, without the list markers that start the first one
   line: number;
   afterBlank: boolean;
+  isBreak: boolean; // "- - -" separates items, as "---" does
+  cutsItem: boolean; // a marker alone on its line, directly below the text of an item
 }
 
 const violation = (assertion: string, message: string, line: number | null): Violation => ({
@@ -76,9 +80,9 @@ const openingRun = (line: string): string | undefined =>
 
 /** Whether the line looks like the opening of a decision block, wherever it stands. */
 const resemblesDecision = (line: string): boolean => {
-  const rest = line.replace(DECISION_PREFIX, '');
+  const rest = line.replace(FENCE_PREFIX, '');
   const run = openingRun(rest);
-  return run !== undefined && RESEMBLES_DECISION.test(rest.slice(run.length));
+  return run !== undefined && RESEMBLES_DECISION.test(rest.slice(run.length).replace(QUOTED, ''));
 };
 
 const closes = (line: string, marker: string): boolean => {
@@ -126,62 +130,76 @@ export function parseDocument(bytes: Uint8Array): ParsedDocument {
 
 function scanBody(result: ParsedDocument, lines: string[], firstLine: number): void {
   let fence: Fence | null = null;
-  let item: Item | null = null;
+  let block: Block | null = null;
   let inRules = false;
 
-  const endItem = (): void => {
-    if (item === null) return;
-    const text = item.lines
-      .map((line) => line.trim())
-      .filter((line) => line !== '')
-      .join(' ');
-    if (text === '' && !item.isBreak) {
-      // Such as "80." at the start of a wrapped line, which cuts the rule above it short.
-      result.grammarViolations.push(
-        violation('empty-item', 'a list marker that no text follows', item.line),
-      );
-    }
-    if (ATTEMPTED_LABEL.test(text)) {
-      const label = RULE_LINE.exec(text)?.groups;
-      if (label) {
-        const { id, kw, text: rest } = label as { id: string; kw: string; text: string };
-        result.rules.push({ id, keyword: kw, text: rest, line: item.line });
-      } else {
-        result.labelViolations.push(
-          violation('rule-label', `malformed rule label: ${text}`, item.line),
-        );
-      }
-    }
-    item = null;
-  };
-
   const rejectStrayLabel = (text: string, number: number): void => {
-    if (!LABEL.test(text)) return;
+    const label = LABEL.exec(text)?.[0];
+    if (label === undefined) return;
     result.labelViolations.push(
-      violation('rule-label', `a rule label that does not start a list item: ${text}`, number),
+      violation('rule-label', `a rule label that does not start a list item: ${label}`, number),
     );
   };
 
+  const endItem = ({ isBreak, cutsItem, line }: Block, text: string): void => {
+    const attempted = ATTEMPTED_LABEL.test(text);
+    if (!isBreak && (text === '' || (cutsItem && !attempted))) {
+      // Such as "80." at the start of a wrapped line, which cuts the rule above it short.
+      result.grammarViolations.push(
+        violation('lone-marker', 'a list marker alone on its line, without text of its own', line),
+      );
+    }
+    if (attempted) {
+      const label = RULE_LINE.exec(text)?.groups;
+      if (label) {
+        const { id, kw, text: rest } = label as { id: string; kw: string; text: string };
+        result.rules.push({ id, keyword: kw, text: rest, line });
+      } else {
+        result.labelViolations.push(violation('rule-label', `malformed rule label: ${text}`, line));
+      }
+    }
+    rejectStrayLabel(text.replace(LEADING_LABEL, ''), line);
+  };
+
+  const endBlock = (): void => {
+    if (block === null) return;
+    const text = block.lines.filter((line) => line !== '').join(' ');
+    if (block.isItem) endItem(block, text);
+    else rejectStrayLabel(text, block.line);
+    block = null;
+  };
+
   const readRulesLine = (line: string, number: number): void => {
+    if (line.trim() === '') {
+      if (block?.isItem) block.afterBlank = true;
+      else endBlock();
+      return;
+    }
     const marker = LIST_MARKER.exec(line);
     const text = (marker ? (marker[2] ?? '') : line).trim();
-    let first = false; // whether the line holds the first text of an item
-    if (marker && (marker[1] === '' || !item || ATTEMPTED_LABEL.test(text))) {
-      endItem();
-      item = { lines: [text], isBreak: BREAK.test(line), line: number, afterBlank: false };
-      first = true;
-    } else if (line.trim() === '') {
-      if (item) item.afterBlank = true;
-      return;
-    } else if (item?.afterBlank && !/^[ \t]/.test(line)) {
-      endItem();
-    } else if (item) {
-      first = item.lines.every((previous) => previous === '');
-      item.lines.push(line);
-      item.afterBlank = false;
+    const indented = /^[ \t]/.test(line);
+    const inItem = block?.isItem === true;
+    const isEmpty = inItem && block?.lines.every((previous) => previous === '') === true;
+
+    if (marker && (!indented || !inItem || (ATTEMPTED_LABEL.test(text) && !isEmpty))) {
+      const isBreak = BREAK.test(line);
+      const cutsItem = text === '' && inItem && !isEmpty && block?.afterBlank === false;
+      endBlock();
+      block = { isItem: true, lines: [text], line: number, afterBlank: false, isBreak, cutsItem };
+    } else if (block && (indented || !block.afterBlank)) {
+      block.lines.push(isEmpty ? text : line.trim());
+      block.afterBlank = false;
+    } else {
+      endBlock();
+      block = {
+        isItem: false,
+        lines: [text],
+        line: number,
+        afterBlank: false,
+        isBreak: false,
+        cutsItem: false,
+      };
     }
-    // endItem checks the label that an item starts with: it can be wrapped over several lines.
-    rejectStrayLabel(first ? text.replace(LEADING_LABEL, '') : line, number);
   };
 
   for (const [index, line] of lines.entries()) {
@@ -189,7 +207,7 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
     if (fence) {
       if (!closes(line, fence.marker)) {
         // Either this block was never closed, or its content needs a longer fence around it.
-        if (openingRun(line.trimStart())?.startsWith(fence.marker)) {
+        if (openingRun(line.replace(FENCE_PREFIX, ''))?.startsWith(fence.marker)) {
           result.grammarViolations.push(
             violation(
               'nested-fence',
@@ -213,7 +231,7 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
       const [, hashes = '', rest = ''] = heading;
       const level = hashes.length;
       const text = rest.replace(/ +$/, '');
-      endItem();
+      endBlock();
       if (inRules) rejectStrayLabel(rest, number);
       result.headings.push({ level, text, line: number });
       if (level <= 2) inRules = level === 2 && text === 'Rules';
@@ -233,7 +251,7 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
     // A misspelled opening at column 0 is still a block: its closing fence must not open one.
     const opening = decision ?? openingRun(line);
     if (opening) {
-      endItem();
+      endBlock();
       fence = { marker: opening, line: number, content: decision ? [] : null };
       continue;
     }
@@ -241,7 +259,7 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
     if (inRules) readRulesLine(line, number);
   }
 
-  endItem();
+  endBlock();
   if (fence) {
     result.grammarViolations.push(
       violation('unclosed-fence', 'the fenced block is never closed', fence.line),
