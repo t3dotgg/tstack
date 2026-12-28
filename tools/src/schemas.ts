@@ -110,12 +110,25 @@ function toViolation(error: ErrorObject): Violation {
   };
 }
 
+/** YAML numbers that JSON does not have. The library accepts them where any value is allowed. */
+function notJson(value: unknown, pointer: string): Violation[] {
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    const message = `${pointer || 'the document'} is ${String(value)}, which is not a JSON value`;
+    return [{ assertion: 'schema', message, line: null, pointer }];
+  }
+  if (typeof value !== 'object' || value === null) return [];
+  return Object.entries(value).flatMap(([key, item]) =>
+    notJson(item, `${pointer}/${escapeSegment(key)}`),
+  );
+}
+
 /** Validates parsed data against the core schema of its kind. An empty result means valid. */
 export function validateSchema(kind: Kind, data: unknown): Violation[] {
   const validate = validators[kind];
-  if (validate(data)) return [];
+  validate(data);
   // An "if" error only says that a branch failed; the errors of the branch say how.
-  return (validate.errors ?? []).filter((error) => error.keyword !== 'if').map(toViolation);
+  const errors = (validate.errors ?? []).filter((error) => error.keyword !== 'if');
+  return [...errors.map(toViolation), ...notJson(data, '')];
 }
 
 /** The `patstack: <kind>/<MAJOR.MINOR>` tag as written, or `null`. The kind may be unsupported. */

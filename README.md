@@ -100,6 +100,7 @@ skills/                    reserved for conforming skill packages; empty in core
   README.md
 tools/                     the document validator, `patstack validate` (TypeScript)
   README.md                how to run it, and what it does not check
+.github/workflows/         runs the checks of tools/ on every pull request
 docs/
   INTENT.md                the author's intent (background, not decisions)
   AUTHORING-GUIDE.md       building a skill from the specifications
@@ -131,7 +132,7 @@ When you change the specifications:
 - Never renumber or reuse a requirement ID; number new requirements from `050` in the area of the document that owns them.
 - Mark every requirement that depends on a proposed ADR, and never describe a proposal as approved.
 - Propose a new design choice as an ADR from [the template](docs/adr/0000-template.md) rather than settling it in prose.
-- Run `cd tools && pnpm verify` before opening a pull request. It checks every fixture except the run reports; verify those as [CONFORMANCE section 3.5](core/CONFORMANCE.md#35-verifying-fixtures) describes.
+- Run `cd tools && pnpm verify` before opening a pull request; GitHub Actions runs it again on every pull request. It checks every fixture except the run reports; verify those as [CONFORMANCE section 3.5](core/CONFORMANCE.md#35-verifying-fixtures) describes.
 - Do not edit anything under `reference/tstack/`.
 
 ## Licence

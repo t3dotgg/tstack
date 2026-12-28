@@ -54,6 +54,26 @@ describe('validateSchema', () => {
       expect(validateSchema('contract', data)).not.toEqual([]);
     },
   );
+
+  // YAML has numbers that JSON does not, and the schema library accepts them as "any value".
+  it.each(['.nan', '-.inf', '1e999'])('rejects %s, which JSON cannot hold', (number) => {
+    const { data, violations } = readYaml(`
+patstack: decision-record/0.1
+id: REV-001
+kind: choice
+topic: review.max-nits
+status: approved
+origin: authored
+statement: The limit.
+value: {limits: [1, ${number}]}
+approved_by: Jane Doe
+approved_on: "2026-11-20"
+`);
+    expect(violations).toEqual([]);
+    expect(validateSchema('decision-record', data)).toMatchObject([
+      { assertion: 'schema', pointer: '/value/limits/1' },
+    ]);
+  });
 });
 
 describe('readTag', () => {
