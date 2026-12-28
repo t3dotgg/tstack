@@ -1,12 +1,24 @@
 // Where a file sits among the roots a run reads (core/KNOWLEDGE-RESOLUTION.md section 3).
 
-import { realpathSync, statSync } from 'node:fs';
-import { isAbsolute, relative, sep } from 'node:path';
+import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { ToolError } from './errors.ts';
 
 export interface Roots {
   repoRoot: string | null;
   userRoot: string | null;
+}
+
+export interface Profile {
+  scope: 'organization' | 'team';
+  id: string;
+  path: string; // the real path
+}
+
+export interface ResolvedRoots {
+  repo: string | null;
+  user: string | null;
+  profiles: Profile[]; // organization first, each level sorted by id
 }
 
 export interface Location {
@@ -24,7 +36,7 @@ export function location(scope: Location['scope'], profile: string | null, path:
 }
 
 /** The real path of a root, with the letter case on disk. */
-export function resolveRoot(root: string): string {
+function resolveRoot(root: string): string {
   try {
     const real = realpathSync.native(root);
     if (statSync(real).isDirectory()) return real;
@@ -35,37 +47,93 @@ export function resolveRoot(root: string): string {
 }
 
 /** The segments of `path` under `root`, or `null` when it is not inside. */
-function inside(root: string, path: string): string[] | null {
+export function inside(root: string, path: string): string[] | null {
   const rest = relative(root, path);
   if (rest === '') return [];
   const parts = rest.split(sep);
   return parts[0] === '..' || isAbsolute(rest) ? null : parts;
 }
 
-function inUserRoot(parts: string[]): Location {
-  const [profiles, level, profile, ...rest] = parts;
-  return profiles === 'profiles' &&
-    (level === 'organization' || level === 'team') &&
-    profile !== undefined &&
-    rest.length
-    ? location(level, profile, rest.join('/'))
-    : location('user', null, parts.join('/'));
+/** The real path of a directory, `null` for anything else or nothing. A dead link is an error. */
+function directory(path: string): string | null {
+  const entry = lstatSync(path, { throwIfNoEntry: false });
+  if (!entry) return null;
+  try {
+    // Throws where a link leads nowhere, or round in a loop.
+    return statSync(path).isDirectory() ? realpathSync.native(path) : null;
+  } catch (error) {
+    if (!entry.isSymbolicLink()) throw error;
+    throw new ToolError('invalid-baseline', `"${path}" is a link that leads nowhere`);
+  }
 }
 
-/** The place of an existing file under the roots, or `null` when it is under neither. */
-export function locate(file: string, roots: Roots): Location | null {
-  const repo = roots.repoRoot === null ? null : resolveRoot(roots.repoRoot);
-  const user = roots.userRoot === null ? null : resolveRoot(roots.userRoot);
-  // A repository must not be able to supply the user root (PS-KNR-014).
-  if (repo !== null && user !== null && inside(repo, user)) {
+// A repository must not be able to supply the user root or a profile (PS-KNR-014).
+function keepOutside(repo: string | null, real: string, path: string): void {
+  if (repo !== null && inside(repo, real)) {
     throw new ToolError(
       'context-in-repository',
-      `the user root "${user}" is inside the repository "${repo}"`,
+      `"${path}" resolves to "${real}", inside the repository "${repo}"`,
     );
   }
-  const real = realpathSync.native(file);
-  const inRepo = repo === null ? null : inside(repo, real);
-  if (inRepo) return location('repository', null, inRepo.join('/'));
-  const inUser = user === null ? null : inside(user, real);
-  return inUser ? inUserRoot(inUser) : null;
+}
+
+function installedProfiles(user: string, repo: string | null): Profile[] {
+  if (directory(join(user, 'profiles')) === null) return [];
+  return (['organization', 'team'] as const).flatMap((scope) => {
+    const level = join(user, 'profiles', scope);
+    if (directory(level) === null) return [];
+    return readdirSync(level)
+      .filter((id) => !id.startsWith('.'))
+      .sort()
+      .flatMap((id) => {
+        const installed = join(level, id);
+        const path = directory(installed);
+        if (path === null) return [];
+        keepOutside(repo, path, installed);
+        return [{ scope, id, path }];
+      });
+  });
+}
+
+/** Resolves the roots and the installed profiles, and checks what has to hold before a run. */
+export function resolveRoots(roots: Roots): ResolvedRoots {
+  const repo = roots.repoRoot === null ? null : resolveRoot(roots.repoRoot);
+  const user = roots.userRoot === null ? null : resolveRoot(roots.userRoot);
+  if (user === null) return { repo, user, profiles: [] };
+  keepOutside(repo, user, roots.userRoot ?? user);
+  return { repo, user, profiles: installedProfiles(user, repo) };
+}
+
+/** The name of a file as its directory lists it, whatever case it was typed in. */
+function storedName(dir: string, typed: string): string {
+  const wanted = lstatSync(join(dir, typed));
+  const names = readdirSync(dir);
+  if (names.includes(typed)) return typed;
+  const same = names.find((name) => {
+    const { dev, ino } = lstatSync(join(dir, name));
+    return dev === wanted.dev && ino === wanted.ino;
+  });
+  return same ?? typed;
+}
+
+/**
+ * The place where an existing file is installed, not where a link leads, or `null` when that is
+ * under no root.
+ */
+export function locate(file: string, { repo, user, profiles }: ResolvedRoots): Location | null {
+  const dir = realpathSync.native(dirname(file));
+  const name = storedName(dir, basename(file));
+  const under = (root: string): string | null => {
+    const parts = inside(root, dir);
+    return parts && [...parts, name].join('/');
+  };
+
+  const inRepo = repo === null ? null : under(repo);
+  if (inRepo !== null) return location('repository', null, inRepo);
+  for (const { scope, id, path } of profiles) {
+    const found = under(path);
+    if (found !== null) return location(scope, id, found);
+  }
+  const inUser = user === null ? null : under(user);
+  return inUser === null ? null : location('user', null, inUser);
 }

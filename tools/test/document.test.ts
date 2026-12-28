@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadBaselines, type Baselines } from '../src/baselines.ts';
 import { checkDocument, readDocument, type DocumentInput } from '../src/checks/document.ts';
+import { resolveRoots } from '../src/location.ts';
 import { failedChecks, notApplicable } from '../src/checks/result.ts';
 import type { CheckResult } from '../src/types.ts';
 import { expectations, fixturesDir } from './expectations.ts';
@@ -22,9 +23,9 @@ const input = (kind: Kind, bytes: Uint8Array, evaluationDate = DATE): DocumentIn
 });
 
 function contextBaselines(context: string | null, date: string): Baselines | null {
-  return context === null
-    ? null
-    : loadBaselines(join(fixturesDir, 'context', context, 'user'), date);
+  if (context === null) return null;
+  const userRoot = join(fixturesDir, 'context', context, 'user');
+  return loadBaselines(resolveRoots({ repoRoot: null, userRoot }), date);
 }
 
 const run = (kind: Kind, source: string): CheckResult[] =>

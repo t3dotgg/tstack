@@ -1,10 +1,10 @@
 // The installed organization baselines: what a repository must not copy (PS-CNT-009).
 
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { join, parse } from 'node:path';
 import { checkDocument, isEffective, readDocument, readRecord } from './checks/document.ts';
 import { ToolError } from './errors.ts';
-import { location, resolveRoot } from './location.ts';
+import { inside, location, type ResolvedRoots } from './location.ts';
 import { RESERVED_CONTRACT_TYPES } from './schemas.ts';
 
 export interface Baselines {
@@ -13,16 +13,6 @@ export interface Baselines {
 }
 
 const isMust = (keyword: string): boolean => keyword === 'MUST' || keyword === 'MUST NOT';
-
-// Missing, or a broken link, is no directory. Anything else that stops the look is an error.
-const isDirectory = (path: string): boolean =>
-  statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
-
-/** The names in a directory, sorted, without hidden ones. */
-const visible = (dir: string): string[] =>
-  readdirSync(dir)
-    .filter((name) => !name.startsWith('.'))
-    .sort();
 
 function isBaselineName(name: string): boolean {
   const { name: stem, ext } = parse(name);
@@ -33,31 +23,35 @@ function isBaselineName(name: string): boolean {
 }
 
 /**
- * Reads the baselines of every organization profile under the user root. Any that fails a check
- * is an `invalid-baseline` error, which names all of them (PS-KNR-053).
+ * Reads the baselines of every installed organization profile. Any that fails a check is an
+ * `invalid-baseline` error, which names all of them (PS-KNR-053).
  */
-export function loadBaselines(userRoot: string, evaluationDate: string): Baselines {
-  const organization = join(resolveRoot(userRoot), 'profiles', 'organization');
+export function loadBaselines(
+  { repo, profiles }: ResolvedRoots,
+  evaluationDate: string,
+): Baselines {
   const mustItems = new Set<string>();
   const mustRules = new Set<string>();
   const invalid: string[] = [];
-  const profiles = isDirectory(organization)
-    ? visible(organization).filter((name) => isDirectory(join(organization, name)))
-    : [];
 
-  for (const profile of profiles) {
-    const dir = join(organization, profile);
-    for (const name of visible(dir).filter(isBaselineName)) {
-      const path = join(dir, name);
-      if (isDirectory(path)) continue;
-      // Built from where it is installed: a linked profile resolves outside the user root.
-      const place = location('organization', profile, name);
+  for (const { id, path: dir } of profiles.filter((p) => p.scope === 'organization')) {
+    const names = readdirSync(dir).filter((name) => !name.startsWith('.'));
+    for (const name of names.filter(isBaselineName).sort()) {
+      // Built from where it is installed, wherever a link leads.
+      const place = location('organization', id, name);
+      let real: string;
       let bytes: Uint8Array;
       try {
-        bytes = readFileSync(path);
+        real = realpathSync.native(join(dir, name));
+        if (statSync(real).isDirectory()) continue;
+        bytes = readFileSync(real);
       } catch {
         invalid.push(`${place.token} cannot be read`);
         continue;
+      }
+      // A repository must not supply the rules it is checked against (PS-KNR-014).
+      if (repo !== null && inside(repo, real)) {
+        throw new ToolError('context-in-repository', `${place.token} is inside the repository`);
       }
       const document = readDocument('baseline', bytes);
       const failed = checkDocument({

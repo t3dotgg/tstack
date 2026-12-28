@@ -3,16 +3,18 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadBaselines, type Baselines } from '../src/baselines.ts';
 import { checkDocument, readDocument } from '../src/checks/document.ts';
-import type { Location } from '../src/location.ts';
+import { locate, resolveRoots, type Location } from '../src/location.ts';
 import type { CheckResult } from '../src/types.ts';
-import { baseline, contract, record, toolError, tree } from './tree.ts';
+import { baseline, contract, link, record, toolError, tree } from './tree.ts';
 
 const DATE = '2026-12-03';
 const PATH = 'profiles/organization/acme/REVIEW.md';
 const RULE = 'Every change is reviewed by a second engineer.';
 const APPROVED = ['status: approved', 'force: must'];
 
-const load = (files: Record<string, string>): Baselines => loadBaselines(tree(files), DATE);
+const loadFrom = (userRoot: string, repoRoot: string | null = null): Baselines =>
+  loadBaselines(resolveRoots({ repoRoot, userRoot }), DATE);
+const load = (files: Record<string, string>): Baselines => loadFrom(tree(files));
 
 describe('loadBaselines', () => {
   it('collects the mandatory items and rules of the organization profiles', () => {
@@ -64,7 +66,7 @@ describe('loadBaselines', () => {
     const elsewhere = tree({ 'REVIEW.md': baseline('acme', `- [SEC-001] MUST: ${RULE}\n`) });
     const user = tree({ 'profiles/organization/x': '' });
     symlinkSync(elsewhere, join(user, 'profiles/organization/acme'));
-    expect([...loadBaselines(user, DATE).mustItems]).toEqual(['org/acme:REVIEW.md#SEC-001']);
+    expect([...loadFrom(user).mustItems]).toEqual(['org/acme:REVIEW.md#SEC-001']);
   });
 
   it.each<[string, string, string]>([
@@ -85,13 +87,52 @@ describe('loadBaselines', () => {
   it('names every invalid baseline, and one that cannot be read', () => {
     const user = tree({ 'profiles/organization/acme/REVIEW.md': 'x' });
     symlinkSync(join(user, 'gone'), join(user, 'profiles/organization/acme/SECURITY.md'));
-    const { message } = toolError(() => loadBaselines(user, DATE));
+    const { message } = toolError(() => loadFrom(user));
     expect(message).toContain('org/acme:REVIEW.md');
     expect(message).toContain('org/acme:SECURITY.md');
   });
 
   it('rejects a user root that does not exist', () => {
-    expect(toolError(() => loadBaselines(join(tree(), 'gone'), DATE)).code).toBe('usage');
+    expect(toolError(() => loadFrom(join(tree(), 'gone'))).code).toBe('usage');
+  });
+});
+
+describe('loadBaselines and links', () => {
+  it('finds nothing without a user root', () => {
+    const roots = resolveRoots({ repoRoot: tree(), userRoot: null });
+    expect(loadBaselines(roots, DATE)).toEqual({ mustItems: new Set(), mustRules: new Set() });
+  });
+
+  it('rejects a baseline file linked into the repository', () => {
+    const repo = tree({ 'policy.md': baseline('acme') });
+    const user = tree();
+    link(join(repo, 'policy.md'), user, PATH);
+    const error = toolError(() => loadFrom(user, repo));
+    expect(error.code).toBe('context-in-repository');
+    expect(error.message).toContain('org/acme:REVIEW.md');
+  });
+
+  it('counts a link loop as an invalid baseline', () => {
+    const user = tree();
+    link('REVIEW.md', user, PATH);
+    const error = toolError(() => loadFrom(user));
+    expect(error.code).toBe('invalid-baseline');
+    expect(error.message).toContain('org/acme:REVIEW.md');
+  });
+
+  it('finds a rule that a repository contract copies', () => {
+    const rule = `- [SEC-001] MUST: ${RULE}\n`;
+    const source = contract(rule);
+    const repo = tree({ 'REVIEW.md': source });
+    const user = tree({ [PATH]: baseline('acme', rule) });
+    const roots = resolveRoots({ repoRoot: repo, userRoot: user });
+    const found = checkDocument({
+      ...readDocument('contract', new TextEncoder().encode(source)),
+      evaluationDate: DATE,
+      location: locate(join(repo, 'REVIEW.md'), roots),
+      baselines: loadBaselines(roots, DATE),
+    }).find((c) => c.check === 'CHK-030');
+    expect(found?.violations.map((v) => v.assertion)).toEqual(['copied-rule']);
   });
 });
 

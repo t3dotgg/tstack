@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach } from 'vitest';
@@ -19,6 +19,12 @@ export function tree(files: Record<string, string> = {}): string {
     writeFileSync(join(root, path), content);
   }
   return root;
+}
+
+/** A symbolic link at `path` under `root`, with the directories above it. */
+export function link(target: string, root: string, path: string): void {
+  mkdirSync(dirname(join(root, path)), { recursive: true });
+  symlinkSync(target, join(root, path));
 }
 
 export function toolError(run: () => unknown): ToolError {
