@@ -1750,5 +1750,61 @@
     ],
     "evaluation_date": "2026-12-03",
     "description": "A write includes an item the operator excluded from the approval."
+  },
+  {
+    "path": "invalid/run-report/012-bootstrap-despite-approved-contract.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-041"
+    ],
+    "requirements": [
+      "PS-SKL-003"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A raw-bootstrap run although discover loaded an approved repository primary contract."
+  },
+  {
+    "path": "invalid/run-report/013-task-answer-written.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-046"
+    ],
+    "requirements": [
+      "PS-INT-009"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A write holds the record of an answer the operator kept for the task only."
+  },
+  {
+    "path": "invalid/run-report/014-effects-above-declared.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-048"
+    ],
+    "requirements": [
+      "PS-EXE-006"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "execute wrote to the workspace of a read-only skill without an approved escalation."
+  },
+  {
+    "path": "invalid/run-report/015-resolved-from-invalid-source.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-050"
+    ],
+    "requirements": [
+      "PS-KNR-004"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A topic is resolved from an item of a source the report itself marks invalid."
   }
 ]

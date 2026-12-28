@@ -25,7 +25,12 @@ interface Output {
     source: string | null;
     kind: string;
     schema_valid: boolean | null;
-    checks: { check: string; status: string; violations: { assertion: string }[] }[];
+    checks: {
+      check: string;
+      status: string;
+      violations: { assertion: string; message: string; line: number | null }[];
+      not_checked: string[];
+    }[];
   }[];
   not_implemented?: string[];
   summary?: { documents: number; failed: number };
@@ -45,6 +50,9 @@ const validate = (...args: string[]) => spawn(['validate', ...args]);
 
 const failing = (output: Output, index = 0): string[] =>
   (output.documents?.[index]?.checks ?? []).filter((c) => c.status === 'fail').map((c) => c.check);
+
+const result = (output: Output, check: string) =>
+  output.documents?.[0]?.checks.find((c) => c.check === check);
 
 const DOCUMENT_GAPS = ['CHK-029', 'CHK-031', 'CHK-033'];
 const MANIFEST_GAPS = ['001', '003', '007', '008', '010', '012', '015'].map((n) => `CHK-${n}`);
@@ -102,7 +110,7 @@ describe('patstack validate', () => {
     });
   });
 
-  it.each(['--evaluation-date', '--kind', '--repo-root', '--user-root'])(
+  it.each(['--evaluation-date', '--kind', '--repo-root', '--user-root', '--manifest'])(
     'refuses %s given twice, and names it',
     (option) => {
       const value = { '--evaluation-date': '2026-12-28', '--kind': 'contract' }[option] ?? tree();
@@ -163,19 +171,19 @@ describe('patstack validate', () => {
     expect(validate(NO_TAG, ...DATE, '--kind', 'contract').status).toBe(1);
   });
 
-  it('says that run reports are not supported yet', () => {
-    for (const args of [[RUN_REPORT], [VALID, '--kind', 'run-report']]) {
-      const { status, output } = validate(...args, ...DATE);
-      expect(status).toBe(2);
-      expect(output.error?.message).toContain('not supported yet');
-    }
-    expect(validate(RUN_REPORT, ...DATE).output.error?.code).toBe('unsupported-kind');
+  it('says that it does not handle another kind', () => {
+    const dir = tree({ 'x.yaml': 'patstack: scenario/0.1\n' });
+    const { status, output } = validate(join(dir, 'x.yaml'), ...DATE);
+    expect(status).toBe(2);
+    expect(output.error?.code).toBe('unsupported-kind');
+    expect(output.error?.message).toContain('"scenario"');
   });
 
   it('names every file it cannot take', () => {
     const missing = join(fixturesDir, 'missing.md');
-    const { output } = validate(NO_TAG, VALID, RUN_REPORT, missing, ...DATE);
-    for (const path of [NO_TAG, RUN_REPORT, missing]) {
+    const other = join(tree({ 'x.yaml': 'patstack: scenario/0.1\n' }), 'x.yaml');
+    const { output } = validate(NO_TAG, VALID, other, missing, ...DATE);
+    for (const path of [NO_TAG, other, missing]) {
       expect(output.error?.message).toContain(path);
     }
   });
@@ -314,5 +322,94 @@ describe('patstack validate', () => {
   it('is executable', () => {
     expect(readFileSync(cli, 'utf8').startsWith('#!/usr/bin/env node\n')).toBe(true);
     expect(statSync(cli).mode & 0o111).not.toBe(0);
+  });
+});
+
+describe('patstack validate, for a run report', () => {
+  const REFUSED = join(fixturesDir, 'invalid/run-report/006-asked-resolved-topic.json');
+  const report = readFileSync(RUN_REPORT, 'utf8');
+  const written = (text: string, name = 'report.json') => join(tree({ [name]: text }), name);
+
+  it('exits 0 for a valid one', () => {
+    const { status, output } = validate(RUN_REPORT, '--manifest', MANIFEST, ...DATE);
+    expect(status).toBe(0);
+    expect(output.documents?.[0]).toMatchObject({ kind: 'run-report', schema_valid: true });
+    expect(output.documents?.[0]?.checks).toHaveLength(14);
+    expect(output.not_implemented).toEqual([]);
+    expect(result(output, 'CHK-041')?.not_checked).toEqual([]);
+  });
+
+  it('exits 1 for one that contradicts itself', () => {
+    const { status, output } = validate(REFUSED, '--manifest', MANIFEST, ...DATE);
+    expect(status).toBe(1);
+    expect(failing(output)).toEqual(['CHK-042']);
+  });
+
+  it('says what it cannot check without a manifest', () => {
+    const { status, output } = validate(RUN_REPORT, ...DATE, '--kind', 'run-report');
+    expect(status).toBe(0);
+    const gaps = ['CHK-041', 'CHK-047', 'CHK-048'].map((id) => result(output, id)?.not_checked);
+    expect(gaps).toEqual([['mode-table'], ['declared-checks'], ['declared-effects']]);
+  });
+
+  it.each([
+    ['a trailing comma', report.replace(/\}\s*$/, ',}'), report.trimEnd().split('\n').length],
+    ['a key without quotes', report.replace('"mode"', 'mode'), 11],
+    ['a comment', report.replace('{', '{ # x'), 1],
+    ['a key given twice', report.replace('"mode"', '"interactive": false, "mode"'), 11],
+  ])('reports %s, which YAML would accept or hide, with its line', (_, text, line) => {
+    const { status, output } = validate(written(text), '--manifest', MANIFEST, ...DATE);
+    expect(status).toBe(1);
+    expect(output.documents?.[0]).toMatchObject({ kind: 'run-report', schema_valid: false });
+    const [first] = result(output, 'CHK-053')?.violations ?? [];
+    expect(first).toMatchObject({ assertion: 'schema', line });
+  });
+
+  it('reports a file that is not JSON at all', () => {
+    const { status, output } = validate(written(''), '--kind', 'run-report', ...DATE);
+    expect(status).toBe(1);
+    expect(failing(output)).toEqual(['CHK-053']);
+  });
+
+  it('refuses a manifest that cannot be read', () => {
+    const missing = join(fixturesDir, 'missing.yaml');
+    const { status, output } = validate(RUN_REPORT, '--manifest', missing, ...DATE);
+    expect(status).toBe(2);
+    expect(output.error?.code).toBe('usage');
+    expect(output.error?.message).toContain(missing);
+  });
+
+  it('refuses an invalid manifest, and says which checks it fails', () => {
+    const invalid = join(fixturesDir, 'invalid/skill-manifest/003-patstack-tag-number.yaml');
+    const { status, output } = validate(RUN_REPORT, '--manifest', invalid, ...DATE);
+    expect(status).toBe(2);
+    expect(output.error?.code).toBe('invalid-manifest');
+    expect(output.error?.message).toContain('CHK-002');
+  });
+
+  it('refuses the manifest of another skill or version, naming every report', () => {
+    const skill = written(report.replace('"id": "code-review"', '"id": "code-audit"'));
+    const version = written(report.replace('"version": "0.1.0"', '"version": "0.2.0"'));
+    const { status, output } = validate(
+      skill,
+      version,
+      RUN_REPORT,
+      '--manifest',
+      MANIFEST,
+      ...DATE,
+    );
+    expect(status).toBe(2);
+    expect(output.error?.code).toBe('manifest-mismatch');
+    for (const part of [skill, 'code-audit', version, '0.2.0']) {
+      expect(output.error?.message).toContain(part);
+    }
+    expect(output.error?.message).not.toContain(RUN_REPORT);
+  });
+
+  it('checks a report that does not name its skill', () => {
+    const unnamed = written(report.replace('"skill"', '"x-skill"'));
+    const { status, output } = validate(unnamed, '--manifest', MANIFEST, ...DATE);
+    expect(status).toBe(1);
+    expect(failing(output)).toEqual(['CHK-053']);
   });
 });

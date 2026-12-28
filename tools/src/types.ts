@@ -1,4 +1,4 @@
-export type Kind = 'skill-manifest' | 'contract' | 'baseline' | 'decision-record';
+export type Kind = 'skill-manifest' | 'contract' | 'baseline' | 'decision-record' | 'run-report';
 export interface Violation {
   assertion: string; // 'schema' means "already reported by schema_valid"
   message: string;

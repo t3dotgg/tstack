@@ -4,6 +4,7 @@ import { parseArgs } from 'node:util';
 import { loadBaselines, type Baselines } from './baselines.ts';
 import { ToolError } from './errors.ts';
 import { resolveRoots, type Roots } from './location.ts';
+import { loadManifest } from './manifest.ts';
 import { CORE_VERSION } from './schemas.ts';
 import type { DocumentResult, Kind } from './types.ts';
 import { isKind, validateFile, type ValidateOptions } from './validate.ts';
@@ -11,13 +12,13 @@ import { isKind, validateFile, type ValidateOptions } from './validate.ts';
 const TOOL = 'patstack validate';
 const USAGE =
   'usage: patstack validate <file>... --evaluation-date YYYY-MM-DD ' +
-  '[--kind <kind>] [--repo-root <dir>] [--user-root <dir>]';
+  '[--kind <kind>] [--repo-root <dir>] [--user-root <dir>] [--manifest <file>]';
 
 const DOCUMENT_GAPS = ['CHK-029', 'CHK-031', 'CHK-033'];
 const MANIFEST_GAPS = ['CHK-001', 'CHK-003', 'CHK-007', 'CHK-008', 'CHK-010', 'CHK-012', 'CHK-015'];
 
 // What is wrong with one file, so that every such file can be named at once.
-const FILE_PROBLEMS = new Set(['usage', 'unknown-kind', 'unsupported-kind']);
+const FILE_PROBLEMS = new Set(['usage', 'unknown-kind', 'unsupported-kind', 'manifest-mismatch']);
 
 export interface Outcome {
   exitCode: 0 | 1 | 2;
@@ -29,6 +30,7 @@ interface Arguments {
   evaluationDate: string;
   kind: Kind | null;
   roots: Roots;
+  manifest: string | null;
 }
 
 const usage = (message: string): ToolError => new ToolError('usage', `${message}; ${USAGE}`);
@@ -55,6 +57,7 @@ function parse(argv: string[]) {
         kind: { type: 'string' },
         'repo-root': { type: 'string' },
         'user-root': { type: 'string' },
+        manifest: { type: 'string' },
       },
     });
   } catch (error) {
@@ -81,14 +84,10 @@ function readArguments(argv: string[]): Arguments {
 
   const { kind = null } = values;
   if (kind !== null && !isKind(kind)) {
-    throw usage(
-      kind === 'run-report'
-        ? 'run reports are not supported yet'
-        : `"${kind}" is not a kind this tool handles`,
-    );
+    throw usage(`"${kind}" is not a kind this tool handles`);
   }
   const roots = { repoRoot: values['repo-root'] ?? null, userRoot: values['user-root'] ?? null };
-  return { files, evaluationDate, kind, roots };
+  return { files, evaluationDate, kind, roots, manifest: values.manifest ?? null };
 }
 
 function validateAll(files: string[], options: ValidateOptions): DocumentResult[] {
@@ -108,15 +107,18 @@ function validateAll(files: string[], options: ValidateOptions): DocumentResult[
 }
 
 function notImplemented(documents: DocumentResult[]): string[] {
-  const manifests = documents.filter((d) => d.kind === 'skill-manifest').length;
+  const kinds = new Set(documents.map((d) => d.kind));
+  const hasDocuments = (['contract', 'baseline', 'decision-record'] as const).some((kind) =>
+    kinds.has(kind),
+  );
   return [
-    ...(manifests ? MANIFEST_GAPS : []),
-    ...(documents.length > manifests ? DOCUMENT_GAPS : []),
+    ...(kinds.has('skill-manifest') ? MANIFEST_GAPS : []),
+    ...(hasDocuments ? DOCUMENT_GAPS : []),
   ].sort();
 }
 
 function validate(argv: string[]): Outcome {
-  const { files, evaluationDate, kind, roots: given } = readArguments(argv);
+  const { files, evaluationDate, kind, roots: given, manifest: named } = readArguments(argv);
   const roots = resolveRoots(given);
   // Wrapped, so that finding none is remembered too.
   let loaded: { found: Baselines | null } | undefined;
@@ -125,7 +127,9 @@ function validate(argv: string[]): Outcome {
       ? null
       : () => (loaded ??= { found: loadBaselines(roots, evaluationDate) }).found;
 
-  const documents = validateAll(files, { evaluationDate, kind, roots, baselines });
+  const manifest = named === null ? null : loadManifest(named);
+
+  const documents = validateAll(files, { evaluationDate, kind, roots, baselines, manifest });
   const failed = documents.filter((d) => d.checks.some((c) => c.status === 'fail')).length;
   return {
     exitCode: failed ? 1 : 0,

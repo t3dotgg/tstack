@@ -129,7 +129,7 @@ Run on information contracts at any scope root, on baselines in installed profil
 
 ### 2.4 Run report checks
 
-Run on every run report a scenario repetition produces, and on the run report fixtures. They decide the invariants I1 to I13 of [RUN-REPORT](RUN-REPORT.md) section 5 (PS-RPT-003); the invariants marked "schema" there are also enforced by `schemas/run-report.schema.json`. CHK-041 and CHK-047 need the manifest context.
+Run on every run report a scenario repetition produces, and on the run report fixtures. They decide the invariants I1 to I13 of [RUN-REPORT](RUN-REPORT.md) section 5 (PS-RPT-003); the invariants marked "schema" there are also enforced by `schemas/run-report.schema.json`. CHK-041, CHK-047 and CHK-048 need the manifest context.
 
 | Check | Assertion | Verifies |
 |---|---|---|
@@ -180,7 +180,7 @@ A fixture whose expected result depends on more than its own file names a contex
 | Entry | Content |
 |---|---|
 | `user/` | A user root: optional user-scope contracts, `profiles/organization/<profile-id>/` and `profiles/team/<profile-id>/` with installed baselines. |
-| `manifest/patstack.yaml` | The skill manifest the fixture is checked against (needed by CHK-041 and CHK-047 for run reports). |
+| `manifest/patstack.yaml` | The skill manifest the fixture is checked against (needed by CHK-041, CHK-047 and CHK-048 for run reports). |
 | `owners/<skill-id>/patstack.yaml` | The manifests of the skills that own (`role: primary`) the contract types whose topics a checked manifest declares (needed by CHK-015). |
 | `context.json` | A JSON object with `evaluation_date` and any `PATSTACK_*` values the checks consume (variables as defined by PS-KNR-013). |
 
@@ -230,20 +230,13 @@ The set below is the minimum. It may grow; nothing in it is renamed. Where a fix
 | `contract` | `001-approved-review`, `002-proposed-template`, `003-user-tech-stack`, `004-with-exception` (context `org-acme-eng`), `005-crlf-line-endings`, `006-rules-subheadings`, `007-withdrawn-rule`, `008-unquoted-date-yaml12` (`approved_on: 2026-11-20` unquoted is a string under YAML 1.2), `009-pending-supersession`, `010-derived-record-history` (context `team-platform`), `011-wrapped-rule`, `012-mixed-list-markers`, `013-nested-rules`, `014-guidance-only`, `015-nested-markers` | `001-no-front-matter`, `002-approved-without-approver`, `003-status-accepted`, `004-authority-field`, `005-scope-field`, `006-yaml-anchor`, `007-missing-rules-heading` (fails CHK-022), `008-duplicate-item-id` (fails CHK-024), `009-bad-rule-line` (fails CHK-023), `010-copied-mandatory` (fails CHK-030, context `org-acme-eng`), `011-topic-prefix-mismatch` (fails CHK-026), `012-byte-order-mark`, `013-unclosed-front-matter`, `014-tilde-fence-decision`, `015-decision-in-list`, `016-decision-in-blockquote` (012 to 016 fail CHK-019), `020-scope-heading` (fails CHK-022), `021-unquoted-version-yaml12` (`version: 1.0` in `baselines[]` is a number), `022-reserved-contract-type`, `023-unreciprocated-supersession` (fails CHK-028), `024-label-without-id`, `025-misspelled-keyword` (both fail CHK-023), `026-unclosed-fence-before-decision`, `027-misspelled-decision-fence` (both fail CHK-019), `028-duplicate-id-after-inline-code` (fails CHK-024), `029-nested-marker-bad-label`, `030-label-in-paragraph` (both fail CHK-023), `031-number-alone-on-a-line` (fails CHK-019) |
 | `baseline` | `001-organization-review`, `002-reference-standard` | `001-scope-field`, `002-status-field`, `003-version-not-semver`, `004-record-without-force` (schema-valid, fails CHK-034) |
 | `decision-record` | `001-choice-approved`, `002-command-argv`, `003-exception-proposed`, `004-proposed-open-decision`, `005-superseded`, `006-adr-proposed` (`origin: drafted`), `007-json-form`, `008-adr-approved` (`origin: authored`), `009-option-value`, `010-unquoted-date-yaml12` | `001-choice-approved-without-value`, `002-single-option`, `003-exception-without-expires`, `004-authority-field`, `005-scope-task`, `006-command-shell-string`, `007-approved-without-approver`, `008-superseded-without-pointer`, `009-date-unpadded`, `010-recommended-not-an-option` (schema-valid, fails CHK-027), `011-waives-without-fragment`, `012-value-disagrees-with-selected` (schema-valid, fails CHK-027), `013-exception-without-applies-to`, `014-unquoted-version-yaml12` (`derived_from.version: 1.0`) |
-| `run-report` (context `code-review-manifest`) | `001-contract-execution-no-questions`, `002-raw-bootstrap-question-and-write`, `003-verification-failed`, `004-non-interactive-blocked`, `005-partial-blocking`, `006-provisional-question-in-discover`, `007-approval-with-excluded`, `008-repo-command-approval-in-validate`, `009-task-only-proposal`, `010-task-only-blocking-finding`, `011-invalid-organization-baseline` | `001-succeeded-with-failed-check`, `002-single-option-question`, `003-write-team-scope`, `004-non-interactive-with-write`, `005-blocking-on-recommendation`, `006-asked-resolved-topic` (schema-valid, fails CHK-042), `007-stage-after-final-persist` (schema-valid, fails CHK-040), `008-severity-mismatch` (an `expired` drift finding marked `blocking`), `009-two-provisional-questions` (schema-valid, fails CHK-044), `010-blocked-stage-then-execute` (schema-valid, fails CHK-040), `011-write-includes-excluded-item` (schema-valid, fails CHK-045) |
+| `run-report` (context `code-review-manifest`) | `001-contract-execution-no-questions`, `002-raw-bootstrap-question-and-write`, `003-verification-failed`, `004-non-interactive-blocked`, `005-partial-blocking`, `006-provisional-question-in-discover`, `007-approval-with-excluded`, `008-repo-command-approval-in-validate`, `009-task-only-proposal`, `010-task-only-blocking-finding`, `011-invalid-organization-baseline`, `012-misnamed-organization-baseline`, `013-misplaced-organization-baseline` | `001-succeeded-with-failed-check`, `002-single-option-question`, `003-write-team-scope`, `004-non-interactive-with-write`, `005-blocking-on-recommendation`, `006-asked-resolved-topic` (schema-valid, fails CHK-042), `007-stage-after-final-persist` (schema-valid, fails CHK-040), `008-severity-mismatch` (an `expired` drift finding marked `blocking`), `009-two-provisional-questions` (schema-valid, fails CHK-044), `010-blocked-stage-then-execute` (schema-valid, fails CHK-040), `011-write-includes-excluded-item` (schema-valid, fails CHK-045), `012-bootstrap-despite-approved-contract` (schema-valid, fails CHK-041), `013-task-answer-written` (schema-valid, fails CHK-046), `014-effects-above-declared` (schema-valid, fails CHK-048), `015-resolved-from-invalid-source` (schema-valid, fails CHK-050) |
 
 ### 3.5 Verifying fixtures
 
-`pnpm verify`, run in `tools/`, checks every fixture except the run reports: its tests assert the `schema_valid` and `failed_checks` of each. They also assert that fixtures and `EXPECTATIONS.json` correspond one to one and that every named context exists. For every fixture except the run reports, this performs CHK-063.
+`pnpm verify`, run in `tools/`, performs CHK-063: its tests assert the `schema_valid` and `failed_checks` of every fixture, checked with the context it names. They also assert that fixtures and `EXPECTATIONS.json` correspond one to one and that every named context exists.
 
-The validator does not handle run reports yet, so their fixtures are verified by hand:
-
-1. Run an off-the-shelf JSON Schema draft 2020-12 validator, which stays uncommitted, on each run report fixture.
-2. Confirm that each fixture's `schema_valid` value matches the validator's result.
-3. Evaluate the run report checks (section 2.4) by a throwaway script or by inspection, against the named context, and confirm the `failed_checks` values.
-4. Record the validator command and the versions used in the pull request description that adds or changes run report fixtures.
-
-The manual procedure is a stand-in for CHK-063, not an implementation of it. Neither it nor `pnpm verify` supports a conformance claim (PS-CNF-001): both check the core's own files, not a skill.
+This does not support a conformance claim (PS-CNF-001): it checks the core's own files, not a skill.
 
 ## 4. Behavioural harness model
 
@@ -682,11 +675,11 @@ Notes on the matrix:
 
 ## 11. What this phase does not ship, and its consequence
 
-The specification-only phase (ADR-0003, approved) is over, and the shared runtime of INTENT Phase 2 has begun. `tools/` holds its first part, a document validator for skill manifests, contracts, baselines and decision records. Still missing:
+The specification-only phase (ADR-0003, approved) is over, and the shared runtime of INTENT Phase 2 has begun. `tools/` holds its first part, a validator for skill manifests, contracts, baselines, decision records and run reports. Still missing:
 
-- in the validator: run reports, and with them CHK-040 to CHK-053; the checks of a skill package as a whole (CHK-001, CHK-003, CHK-007, CHK-008, CHK-010, CHK-012 and CHK-015); and CHK-029, CHK-031 and CHK-033;
+- in the validator: the checks of a skill package as a whole (CHK-001, CHK-003, CHK-007, CHK-008, CHK-010, CHK-012 and CHK-015); and CHK-029, CHK-031 and CHK-033;
 - the rest of the checks it implements only in part, which [its README](../tools/README.md#what-is-not-checked) lists;
-- a committed implementation of the self-checks CHK-060, CHK-061, CHK-062, CHK-064, CHK-065 and CHK-066 of section 12. The tests in `tools/` perform CHK-063 for every fixture except the run reports, and part of CHK-064: they validate every ADR's front matter as a decision record, but do not check every field rule of PS-GEN-012, the required body headings or the index;
+- a committed implementation of the self-checks CHK-060, CHK-061, CHK-062, CHK-064, CHK-065 and CHK-066 of section 12. The tests in `tools/` perform CHK-063, and part of CHK-064: they validate every ADR's front matter as a decision record, but do not check every field rule of PS-GEN-012, the required body headings or the index;
 - discovery, the resolver, the drift detector and the packager;
 - a behavioural harness implementing sections 4 to 9;
 - the machine schema of `scenarios.yaml`, which ships with the harness (ADR-0018);
@@ -696,7 +689,7 @@ Since `tools/` exists, CHK-067 applies. For the validator, `tools/test/cli.test.
 
 The tools are written in TypeScript on Node LTS, and work on the reference skills of INTENT Phase 3 waits for the resolver as well as the rest of the validator (ADR-0005, approved).
 
-The consequence is stated once, here, and cited elsewhere: **no skill can claim conformance to core 0.1 until both a validator and a harness exist** (PS-CNF-001). No harness exists, and the validator does not implement every check that a claim needs. Fixtures are verified as section 3.5 describes, which supports review of the schemas but no claim. `patstack validate` gives no result for the run report fixtures, so it is not yet a conforming validator in the sense of section 3.3. Core operations in 0.x may use any conforming validator the operator supplies (section 3.3; [EXECUTION-PRINCIPLES](EXECUTION-PRINCIPLES.md) section 3).
+The consequence is stated once, here, and cited elsewhere: **no skill can claim conformance to core 0.1 until both a validator and a harness exist** (PS-CNF-001). No harness exists, and the validator does not implement every check that a claim needs. Fixtures are verified as section 3.5 describes, which supports review of the schemas but no claim. `patstack validate` gives the listed result for every fixture, so it is a conforming validator in the sense of section 3.3; that says it is right where it judges, not that it judges everything. Core operations in 0.x may use any conforming validator the operator supplies (section 3.3; [EXECUTION-PRINCIPLES](EXECUTION-PRINCIPLES.md) section 3).
 
 ## 12. Self-checks on this repository
 

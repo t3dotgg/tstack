@@ -77,7 +77,15 @@ const validators: Record<Kind, ValidateFunction> = {
   contract: compiled('contract'),
   baseline: compiled('baseline'),
   'decision-record': compiled('decision-record'),
+  'run-report': compiled('run-report'),
 };
+
+/** Whether a value has the form that a name of `common.schema.json` stands for. */
+export function hasForm(name: string, value: unknown): boolean {
+  const validate = ajv.getSchema(`${common.$id}#/$defs/${name}`);
+  if (!validate) throw new Error(`common.schema.json: no $defs[${JSON.stringify(name)}]`);
+  return validate(value) === true;
+}
 
 export const escapeSegment = (key: string): string =>
   key.replaceAll('~', '~0').replaceAll('/', '~1');

@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { loadBaselines } from '../src/baselines.ts';
 import { failedChecks } from '../src/checks/result.ts';
 import { resolveRoots } from '../src/location.ts';
+import { loadManifest } from '../src/manifest.ts';
 import type { DocumentResult, Kind } from '../src/types.ts';
 import { validateFile } from '../src/validate.ts';
 import { expectations, fixturesDir, type Expectation } from './expectations.ts';
@@ -19,16 +20,21 @@ const WITHOUT_A_TAG = [
   'invalid/skill-manifest/003-patstack-tag-number.yaml',
 ];
 
-const documents = expectations.filter((e) => e.schema !== 'run-report');
-
 function validate({ path, context, evaluation_date }: Expectation, kind: Kind | null) {
-  const userRoot = context === null ? null : join(fixturesDir, 'context', context, 'user');
+  // A context holds a user root, or the manifest of the skill that ran.
+  const within = (path: string): string | null => {
+    const found = context === null ? null : join(fixturesDir, 'context', context, path);
+    return found !== null && existsSync(found) ? found : null;
+  };
+  const userRoot = within('user');
+  const manifest = within('manifest/patstack.yaml');
   const roots = resolveRoots({ repoRoot: null, userRoot });
   return validateFile(join(fixturesDir, path), {
     evaluationDate: evaluation_date,
     kind,
     roots,
     baselines: userRoot === null ? null : () => loadBaselines(roots, evaluation_date),
+    manifest: manifest === null ? null : loadManifest(manifest),
   });
 }
 
@@ -37,11 +43,11 @@ const outcome = ({ schema_valid, checks }: DocumentResult) => ({
   failed_checks: failedChecks(checks),
 });
 
-it('has the 92 fixtures that are not run reports', () => {
-  expect(documents).toHaveLength(92);
+it('has 120 fixtures', () => {
+  expect(expectations).toHaveLength(120);
 });
 
-describe.each(documents)('$path', (entry) => {
+describe.each(expectations)('$path', (entry) => {
   const expected = { schema_valid: entry.schema_valid, failed_checks: entry.failed_checks };
 
   it('gives the expected result', () => {
@@ -86,6 +92,7 @@ it.each(adrs)('finds no violation in %s', (name) => {
     kind: null,
     roots: resolveRoots({ repoRoot: null, userRoot: null }),
     baselines: null,
+    manifest: null,
   });
   expect(found).toMatchObject({ kind: 'decision-record', schema_valid: true });
   expect(found.checks.flatMap((c) => c.violations)).toEqual([]);

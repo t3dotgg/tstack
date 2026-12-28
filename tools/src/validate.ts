@@ -2,40 +2,28 @@
 
 import { readFileSync, statSync } from 'node:fs';
 import type { Baselines } from './baselines.ts';
-import { isIncompatible, taggedVersion } from './checks/data.ts';
+import { isIncompatible, isMapping, taggedVersion, type Mapping } from './checks/data.ts';
 import { checkDocument, isCompared, readDocument } from './checks/document.ts';
 import { checkManifest } from './checks/manifest.ts';
 import { checkStandaloneRecord } from './checks/record.ts';
+import { checkReport } from './checks/report.ts';
 import { ToolError } from './errors.ts';
 import { isMarkdown, parseDocument } from './grammar.ts';
 import { locate, type Location, type ResolvedRoots } from './location.ts';
 import { readTag, validateSchema } from './schemas.ts';
 import type { CheckResult, DocumentResult, Kind, Violation } from './types.ts';
-import { readYaml, type YamlResult } from './yaml.ts';
+import { readJsonFile, readYaml, readYamlFile, type YamlResult } from './yaml.ts';
 
 export interface ValidateOptions {
   evaluationDate: string;
   kind: Kind | null; // null: the schema tag says
   roots: ResolvedRoots;
   baselines: (() => Baselines | null) | null; // null without a user root
+  manifest: Mapping | null; // of the skill whose run reports are checked
 }
 
 export const isKind = (value: string): value is Kind =>
-  ['skill-manifest', 'contract', 'baseline', 'decision-record'].includes(value);
-
-function readWhole(bytes: Uint8Array): YamlResult {
-  let text: string;
-  try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch {
-    const message = 'the file is not valid UTF-8';
-    return {
-      data: null,
-      violations: [{ assertion: 'encoding', message, line: null, pointer: null }],
-    };
-  }
-  return readYaml(text);
-}
+  ['skill-manifest', 'contract', 'baseline', 'decision-record', 'run-report'].includes(value);
 
 function readFrontMatter(bytes: Uint8Array): YamlResult {
   const { frontMatter, grammarViolations } = parseDocument(bytes);
@@ -47,7 +35,7 @@ function readFrontMatter(bytes: Uint8Array): YamlResult {
 
 /** For a file whose kind does not settle how it is read: a record, or a kind still unknown. */
 const readByExtension = (path: string, bytes: Uint8Array): YamlResult =>
-  isMarkdown(path) ? readFrontMatter(bytes) : readWhole(bytes);
+  isMarkdown(path) ? readFrontMatter(bytes) : readYamlFile(bytes);
 
 function inferKind(path: string, bytes: Uint8Array): Kind {
   const tag = readTag(readByExtension(path, bytes).data);
@@ -60,9 +48,7 @@ function inferKind(path: string, bytes: Uint8Array): Kind {
   if (isKind(tag.kind)) return tag.kind;
   throw new ToolError(
     'unsupported-kind',
-    tag.kind === 'run-report'
-      ? `"${path}" is a run report, and run reports are not supported yet`
-      : `"${path}" is tagged "${tag.kind}", a kind this tool does not handle`,
+    `"${path}" is tagged "${tag.kind}", a kind this tool does not handle`,
   );
 }
 
@@ -86,12 +72,27 @@ interface Checked {
   checks: CheckResult[];
 }
 
+/** Judging a report against the manifest of another skill would give a wrong answer. */
+function refuseOtherSkill(path: string, report: unknown, manifest: Mapping): void {
+  const skill = isMapping(report) ? report['skill'] : null;
+  if (!isMapping(skill)) return;
+  for (const key of ['id', 'version']) {
+    const [ran, given] = [skill[key], manifest[key]];
+    // A value of another type is the schema's problem.
+    if (typeof ran !== 'string' || ran === given) continue;
+    throw new ToolError(
+      'manifest-mismatch',
+      `"${path}" is of a skill with the ${key} "${ran}", and the manifest has "${String(given)}"`,
+    );
+  }
+}
+
 function check(
   kind: Kind,
   path: string,
   bytes: Uint8Array,
   place: Location | null,
-  { evaluationDate, baselines }: ValidateOptions,
+  { evaluationDate, baselines, manifest }: ValidateOptions,
 ): Checked {
   if (kind === 'contract' || kind === 'baseline') {
     const document = readDocument(kind, bytes);
@@ -105,8 +106,15 @@ function check(
     });
     return { ...document, checks };
   }
+  if (kind === 'run-report') {
+    const { data, violations } = readJsonFile(bytes);
+    if (manifest) refuseOtherSkill(path, data, manifest);
+    const schema = validateSchema(kind, data);
+    const checks = checkReport(data, violations, schema, manifest);
+    return { data, yaml: violations, schema, checks };
+  }
   const { data, violations } =
-    kind === 'skill-manifest' ? readWhole(bytes) : readByExtension(path, bytes);
+    kind === 'skill-manifest' ? readYamlFile(bytes) : readByExtension(path, bytes);
   const schema = validateSchema(kind, data);
   const run = kind === 'skill-manifest' ? checkManifest : checkStandaloneRecord;
   return { data, yaml: violations, schema, checks: run(data, violations, schema) };

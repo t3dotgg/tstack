@@ -11,7 +11,7 @@ Read it with three facts in mind:
 
 - **It is informative.** Every rule it mentions is owned by a core document and is cited by its requirement ID. Where this guide and a requirement disagree, the requirement governs ([core/README.md](../core/README.md#normative-and-informative-text)).
 - **It is written against a draft.** The manifest format (`patstack.yaml`, ADR-0008) and the document representation (ADR-0006) are decided, but most of core 0.1 is still a proposal. The question blocks and the run report all depend on proposed ADRs, listed in the status block above; a decision on any of them can change what this guide tells you to write.
-- **A program checks only part of your work.** `tools/` holds a document validator that checks a manifest and knowledge documents, in part. It does not check a package as a whole, and no behavioural harness exists, so no skill can claim conformance to core 0.1 (PS-CNF-001). What you can do today is run the validator on your package's files and verify the rest by hand.
+- **A program checks only part of your work.** `tools/` holds a validator that checks a manifest, knowledge documents and run reports, in part. It does not check a package as a whole, and no behavioural harness exists, so no skill can claim conformance to core 0.1 (PS-CNF-001). What you can do today is run the validator on your package's files and verify the rest by hand.
 
 All three examples are **illustrative, not shipped**: `code-review`, `grill-with-me` and `architecture` are the reference skills of INTENT Phase 3, after the Phase 2 shared runtime, and no file under `skills/` exists for them in core 0.1. Names, versions, paths and dates in the examples are invented.
 
@@ -268,6 +268,12 @@ Check everything else by hand. The assertions are owned by [CONFORMANCE section 
 | CHK-014 | Topics and families are unique, their prefixes are declared contract types, none starts with `task.` or `patstack.`, a family is `choice` or `information` with no options, options appear only on other `choice` topics with unique ids, and every topic the template's records use, and every `command_topic`, is declared, singly or through a family. | 5, 6 | Part: not the template's records |
 | CHK-015 | For each contract type another skill owns, your declarations of its topics equal the owner's manifest in kind, option ids and option values, and you declare no family of it that the owner does not; for a type no skill owns, your `choice` topics of it declare no options. | 5 | No |
 | CHK-016 | No path, `steps` section or tool argument refers to a repository path other than a declared contract's file. | 5, 8, 9 | Part: the manifest only, not `steps` sections |
+
+Once your skill has run and written a run report, the same command checks whether the report agrees with itself and with your manifest. It says nothing about whether the report is true:
+
+```sh
+node tools/src/cli.ts validate <report>.json --manifest <your-skill>/patstack.yaml --evaluation-date YYYY-MM-DD
+```
 
 You may also validate the data files with any off-the-shelf JSON Schema draft 2020-12 validator and a YAML 1.2 parser. [`schemas/README.md`](../schemas/README.md) explains how the six schemas reference each other and how to extract front matter and decision blocks from Markdown documents for validation.
 
