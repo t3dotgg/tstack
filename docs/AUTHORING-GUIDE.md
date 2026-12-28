@@ -11,7 +11,7 @@ Read it with three facts in mind:
 
 - **It is informative.** Every rule it mentions is owned by a core document and is cited by its requirement ID. Where this guide and a requirement disagree, the requirement governs ([core/README.md](../core/README.md#normative-and-informative-text)).
 - **It is written against a draft.** The manifest format (`patstack.yaml`, ADR-0008) and the document representation (ADR-0006) are decided, but most of core 0.1 is still a proposal. The question blocks and the run report all depend on proposed ADRs, listed in the status block above; a decision on any of them can change what this guide tells you to write.
-- **Nothing checks your work yet.** This phase commits no tooling ([ADR-0003](adr/0003-specification-only-foundation.md)), so no validator or behavioural harness exists, and no skill can claim conformance to core 0.1 until both do (PS-CNF-001). What you can do today is build a package that a future validator would accept, and verify it by hand.
+- **A program checks only part of your work.** `tools/` holds a document validator that checks a manifest and knowledge documents, in part. It does not check a package as a whole, and no behavioural harness exists, so no skill can claim conformance to core 0.1 (PS-CNF-001). What you can do today is run the validator on your package's files and verify the rest by hand.
 
 All three examples are **illustrative, not shipped**: `code-review`, `grill-with-me` and `architecture` are the reference skills of INTENT Phase 3, after the Phase 2 shared runtime, and no file under `skills/` exists for them in core 0.1. Names, versions, paths and dates in the examples are invented.
 
@@ -241,28 +241,34 @@ Finally, walk the checklist in the next section.
 
 ## Checking the package by inspection
 
-No checker exists in this phase (ADR-0003), so check each item by hand. The assertions are owned by [CONFORMANCE section 2.2](../core/CONFORMANCE.md#22-skill-package-checks); the second column only tells you where to look.
+The validator covers some of these checks. Run it from the root of the Pat Stack repository on your manifest, template and reference standards, without `--repo-root` ([tools/README.md](../tools/README.md) says why):
 
-| Check | What to look at | Step |
-|---|---|---|
-| CHK-001 | `SKILL.md` and `patstack.yaml` both sit at the package root. | 2, 4 |
-| CHK-002 | The manifest parses under the YAML subset and validates against `schemas/skill-manifest.schema.json`; `resolve` and `persist` are `core`. | 4, 5, 8, 9 |
-| CHK-003 | The directory name, the manifest `id` and the `SKILL.md` `name` are the same string. | 1, 2 |
-| CHK-004 | The version in the manifest's schema tag equals the version on the begin line of the carried block, and is compatible with the core you target (while the major version is 0, the minors have to be equal, PS-PKG-008). | 3, 4 |
-| CHK-005 | Every path in the manifest is relative, has no `..`, stays in the package and exists; every `steps` anchor matches a heading slug. | 8, 9 |
-| CHK-006 | At most one contract has `role: primary`, and it names a template. | 5 |
-| CHK-007 | The template validates as a `proposed` contract of the declared type with the three required headings. | 6 |
-| CHK-008 | Each reference standard validates as a baseline with `profile` equal to the skill id, a declared contract type and its own version. | 7 |
-| CHK-009 | Verification ids are unique; each `tool` is a declared tool; each `command_topic` is a declared `command` topic. | 9 |
-| CHK-010 | The block in `SKILL.md` is byte-identical to the canonical block for its version, after line endings are normalized. | 3 |
-| CHK-011 | Every key outside the schema starts with `x-`; vendor data lives only there or in adapter-owned files. | 4, 8 |
-| CHK-012 | Nothing in the package refers to `reference/`. | 9 |
-| CHK-013 | The template and every reference standard carry a schema tag compatible with the core you target. | 6, 7 |
-| CHK-014 | Topics and families are unique, their prefixes are declared contract types, none starts with `task.` or `patstack.`, a family is `choice` or `information` with no options, options appear only on other `choice` topics with unique ids, and every topic the template's records use is declared, singly or through a family. | 5, 6 |
-| CHK-015 | For each contract type another skill owns, your declarations of its topics equal the owner's manifest in kind, option ids and option values, and you declare no family of it that the owner does not; for a type no skill owns, your `choice` topics of it declare no options. | 5 |
-| CHK-016 | No path, `steps` section or tool argument refers to a repository path other than a declared contract's file. | 5, 8, 9 |
+```sh
+node tools/src/cli.ts validate <file>... --evaluation-date YYYY-MM-DD
+```
 
-You may validate the data files with any off-the-shelf JSON Schema draft 2020-12 validator and a YAML 1.2 parser, as long as nothing of it is committed to this repository in this phase. [`schemas/README.md`](../schemas/README.md) explains how the six schemas reference each other and how to extract front matter and decision blocks from Markdown documents for validation.
+Check everything else by hand. The assertions are owned by [CONFORMANCE section 2.2](../core/CONFORMANCE.md#22-skill-package-checks); the second column only tells you where to look, and the last says what the validator checks.
+
+| Check | What to look at | Step | Validator |
+|---|---|---|---|
+| CHK-001 | `SKILL.md` and `patstack.yaml` both sit at the package root. | 2, 4 | No |
+| CHK-002 | The manifest parses under the YAML subset and validates against `schemas/skill-manifest.schema.json`; `resolve` and `persist` are `core`. | 4, 5, 8, 9 | Yes |
+| CHK-003 | The directory name, the manifest `id` and the `SKILL.md` `name` are the same string. | 1, 2 | No |
+| CHK-004 | The version in the manifest's schema tag equals the version on the begin line of the carried block, and is compatible with the core you target (while the major version is 0, the minors have to be equal, PS-PKG-008). | 3, 4 | Part: not the carried block |
+| CHK-005 | Every path in the manifest is relative, has no `..`, stays in the package and exists; every `steps` anchor matches a heading slug. | 8, 9 | Part: not existence or anchors |
+| CHK-006 | At most one contract has `role: primary`, and it names a template. | 5 | Yes |
+| CHK-007 | The template validates as a `proposed` contract of the declared type with the three required headings. | 6 | No; it does run the document checks on the template |
+| CHK-008 | Each reference standard validates as a baseline with `profile` equal to the skill id, a declared contract type and its own version. | 7 | No; it does run the document checks on each standard |
+| CHK-009 | Verification ids are unique; each `tool` is a declared tool; each `command_topic` is a declared `command` topic. | 9 | Yes |
+| CHK-010 | The block in `SKILL.md` is byte-identical to the canonical block for its version, after line endings are normalized. | 3 | No |
+| CHK-011 | Every key outside the schema starts with `x-`; vendor data lives only there or in adapter-owned files. | 4, 8 | Part: the manifest only |
+| CHK-012 | Nothing in the package refers to `reference/`. | 9 | No |
+| CHK-013 | The template and every reference standard carry a schema tag compatible with the core you target. | 6, 7 | Yes |
+| CHK-014 | Topics and families are unique, their prefixes are declared contract types, none starts with `task.` or `patstack.`, a family is `choice` or `information` with no options, options appear only on other `choice` topics with unique ids, and every topic the template's records use, and every `command_topic`, is declared, singly or through a family. | 5, 6 | Part: not the template's records |
+| CHK-015 | For each contract type another skill owns, your declarations of its topics equal the owner's manifest in kind, option ids and option values, and you declare no family of it that the owner does not; for a type no skill owns, your `choice` topics of it declare no options. | 5 | No |
+| CHK-016 | No path, `steps` section or tool argument refers to a repository path other than a declared contract's file. | 5, 8, 9 | Part: the manifest only, not `steps` sections |
+
+You may also validate the data files with any off-the-shelf JSON Schema draft 2020-12 validator and a YAML 1.2 parser. [`schemas/README.md`](../schemas/README.md) explains how the six schemas reference each other and how to extract front matter and decision blocks from Markdown documents for validation.
 
 ## Worked example 1: `code-review`
 

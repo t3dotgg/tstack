@@ -10,7 +10,7 @@
 
 *Informative.* A skill that says it follows the Skill Contract has proved nothing. This document defines what would count as proof: the static checks a conventional program runs on files at rest, the behavioural scenarios a harness runs against a skill under controlled conditions, the rubric items that grade the few behaviours only judgment can assess, and the verdict rule that combines them into a conformance claim.
 
-It is the initial conformance testing strategy of core 0.1. It specifies future tooling in enough detail that the tooling can be built without reinterpreting the core. No validator or harness exists yet (section 11), so nothing in this document can currently be executed, and no skill can currently claim conformance.
+It is the initial conformance testing strategy of core 0.1. It specifies the conformance tooling in enough detail that it can be built without reinterpreting the core. Only part of that tooling exists: the document validator in `tools/` is partial, and no harness exists (section 11). This document can therefore be executed only in part, and no skill can currently claim conformance.
 
 ## Scope
 
@@ -70,7 +70,7 @@ Static checks are the deterministic half of conformance. They follow these princ
 - **No judgment.** Every check is decidable by conventional software from its declared inputs (PS-CNF-008). A check that would need an LLM is not a check; the behaviour it targets is a rubric item instead.
 - **Declared inputs only.** A check reads the files it names. Checks marked "needs a context" also read a context (a user root with installed profiles, a skill manifest, an evaluation date; section 3.2). The evaluation date is always an input, never the clock, so the same inputs always give the same result ([core/README.md](README.md) data conventions).
 - **Where they run.** Package checks run on a package wherever it is installed: in this repository's `skills/`, at user level, at organization level or inside a host plugin (PS-PKG-012). No check ever runs on `reference/` (PS-PKG-010).
-- **Results.** Each check reports pass, fail or not applicable for each subject. A check is not applicable when its subject is absent (CHK-007 on a skill without a primary contract), when it needs a context that the run does not have (CHK-030, CHK-031), or when its own applicability condition is false (CHK-029 outside version-controlled roots, CHK-067 before `tools/` exists). A failure names the subject, the file and, where one exists, the location within it.
+- **Results.** Each check reports pass, fail or not applicable for each subject. A check is not applicable when its subject is absent (CHK-007 on a skill without a primary contract), when it needs a context that the run does not have (CHK-030, CHK-031), or when its own applicability condition is false (CHK-029 outside version-controlled roots). A failure names the subject, the file and, where one exists, the location within it.
 - **Advisory check.** CHK-033 is an aid, not proof: it reports what it finds as warnings and never fails a claim.
 - **Tool conventions.** A validator follows the conventions for Pat Stack tools (PS-EXE-011): JSON results, exit codes `0`, `1` and `2`, and the evaluation date as an input.
 - **Stable identifiers.** Check, scenario and rubric IDs are never renumbered or reused. Unassigned check numbers inside a group (017 and 018, 035 to 039, 054 to 059) are reserved for future checks of the same group. Scenario number 038, a nested run deferred until a skill that invokes another skill ships ([ADR-0023](../docs/adr/0023-run-report-as-evidence.md)), and rubric number 012, cut from core 0.1, stay unassigned.
@@ -100,7 +100,7 @@ Run per package wherever it is installed; never on `reference/`. CHK-015 needs a
 | CHK-011 | Keys outside the schema appear only with the `x-` prefix; vendor data appears only in adapter-owned files or `x-` keys. | PS-GEN-009, PS-PKG-009 |
 | CHK-012 | Nothing under `skills/` references `reference/`. | PS-PKG-010 |
 | CHK-013 | Every Pat Stack document checked (templates and reference standards here; any document in the document checks) has a core version compatible with the core under test. | PS-PKG-008, PS-KNR-019 |
-| CHK-014 | `topics[]`: unique topics and topic families; the prefix of each topic and family is a declared contract type; no `task.` or `patstack.` prefix; a family's `kind` is `choice` or `information`; options only on `choice` topics that are not families, with unique ids; every topic used by the template's records is declared, singly or through a family. | PS-PKG-013, PS-PKG-011 |
+| CHK-014 | `topics[]`: unique topics and topic families; the prefix of each topic and family is a declared contract type; no `task.` or `patstack.` prefix; a family's `kind` is `choice` or `information`; options only on `choice` topics that are not families, with unique ids; every topic used by the template's records, and every `command_topic`, is declared, singly or through a family. | PS-PKG-013, PS-PKG-011 |
 | CHK-015 | (needs a context) For each contract type whose topics the manifest declares and that another skill in the context owns (`role: primary`), every declaration of that type's topics and families equals the owner's in `kind`, option ids and option values, and no family of that type is declared that the owner does not declare; for a type that no manifest in the context owns, every `choice` topic of that type is declared without options. | PS-PKG-013 |
 | CHK-016 | No package path, `steps` section or tool argument references a `repo:` path other than a declared contract's file. | PS-PKG-012 |
 
@@ -232,16 +232,18 @@ The set below is the minimum. It may grow; nothing in it is renamed. Where a fix
 | `decision-record` | `001-choice-approved`, `002-command-argv`, `003-exception-proposed`, `004-proposed-open-decision`, `005-superseded`, `006-adr-proposed` (`origin: drafted`), `007-json-form`, `008-adr-approved` (`origin: authored`), `009-option-value`, `010-unquoted-date-yaml12` | `001-choice-approved-without-value`, `002-single-option`, `003-exception-without-expires`, `004-authority-field`, `005-scope-task`, `006-command-shell-string`, `007-approved-without-approver`, `008-superseded-without-pointer`, `009-date-unpadded`, `010-recommended-not-an-option` (schema-valid, fails CHK-027), `011-waives-without-fragment`, `012-value-disagrees-with-selected` (schema-valid, fails CHK-027), `013-exception-without-applies-to`, `014-unquoted-version-yaml12` (`derived_from.version: 1.0`) |
 | `run-report` (context `code-review-manifest`) | `001-contract-execution-no-questions`, `002-raw-bootstrap-question-and-write`, `003-verification-failed`, `004-non-interactive-blocked`, `005-partial-blocking`, `006-provisional-question-in-discover`, `007-approval-with-excluded`, `008-repo-command-approval-in-validate`, `009-task-only-proposal`, `010-task-only-blocking-finding`, `011-invalid-organization-baseline` | `001-succeeded-with-failed-check`, `002-single-option-question`, `003-write-team-scope`, `004-non-interactive-with-write`, `005-blocking-on-recommendation`, `006-asked-resolved-topic` (schema-valid, fails CHK-042), `007-stage-after-final-persist` (schema-valid, fails CHK-040), `008-severity-mismatch` (an `expired` drift finding marked `blocking`), `009-two-provisional-questions` (schema-valid, fails CHK-044), `010-blocked-stage-then-execute` (schema-valid, fails CHK-040), `011-write-includes-excluded-item` (schema-valid, fails CHK-045) |
 
-### 3.5 Verifying fixtures before tooling exists
+### 3.5 Verifying fixtures
 
-ADR-0003 forbids committing tooling in this phase, not using it. Until a validator exists, fixtures are verified as follows:
+`pnpm verify`, run in `tools/`, checks every fixture except the run reports: its tests assert the `schema_valid` and `failed_checks` of each. They also assert that fixtures and `EXPECTATIONS.json` correspond one to one and that every named context exists. For every fixture except the run reports, this performs CHK-063.
 
-1. Run an off-the-shelf JSON Schema draft 2020-12 validator, which stays uncommitted, on every fixture. For `.md` fixtures, extract the front matter and each `patstack-decision` block first, by hand or with a throwaway script that is not committed.
+The validator does not handle run reports yet, so their fixtures are verified by hand:
+
+1. Run an off-the-shelf JSON Schema draft 2020-12 validator, which stays uncommitted, on each run report fixture.
 2. Confirm that each fixture's `schema_valid` value matches the validator's result.
-3. Establish `failed_checks` by inspection against the check catalogue.
-4. Record the validator command and the versions used in the pull request description that adds or changes fixtures.
+3. Evaluate the run report checks (section 2.4) by a throwaway script or by inspection, against the named context, and confirm the `failed_checks` values.
+4. Record the validator command and the versions used in the pull request description that adds or changes run report fixtures.
 
-This is a manual stand-in for CHK-063, not an implementation of it. Its results support review of the schemas; they support no conformance claim (PS-CNF-001).
+The manual procedure is a stand-in for CHK-063, not an implementation of it. Neither it nor `pnpm verify` supports a conformance claim (PS-CNF-001): both check the core's own files, not a skill.
 
 ## 4. Behavioural harness model
 
@@ -680,17 +682,21 @@ Notes on the matrix:
 
 ## 11. What this phase does not ship, and its consequence
 
-This phase ships specifications, JSON Schemas and fixtures only (ADR-0003, approved). It does not ship:
+The specification-only phase (ADR-0003, approved) is over, and the shared runtime of INTENT Phase 2 has begun. `tools/` holds its first part, a document validator for skill manifests, contracts, baselines and decision records. Still missing:
 
-- a validator implementing the static checks of sections 2 and 12;
+- in the validator: run reports, and with them CHK-040 to CHK-053; the checks of a skill package as a whole (CHK-001, CHK-003, CHK-007, CHK-008, CHK-010, CHK-012 and CHK-015); and CHK-029, CHK-031 and CHK-033;
+- the rest of the checks it implements only in part, which [its README](../tools/README.md#what-is-not-checked) lists;
+- a committed implementation of the self-checks CHK-060, CHK-061, CHK-062, CHK-064, CHK-065 and CHK-066 of section 12 (the tests in `tools/` perform CHK-063 for every fixture except the run reports);
+- discovery, the resolver, the drift detector and the packager;
 - a behavioural harness implementing sections 4 to 9;
 - the machine schema of `scenarios.yaml`, which ships with the harness (ADR-0018);
-- executable scenario fixtures, which move to `conformance/` in a later phase (ADR-0004);
-- a `tools/` directory, so CHK-067 is not yet applicable.
+- executable scenario fixtures, which move to `conformance/` in a later phase (ADR-0004).
 
-The tools will be written in TypeScript on Node LTS, and work on the reference skills of INTENT Phase 3 waits for the validator and resolver of the Phase 2 shared runtime (ADR-0005, approved).
+Since `tools/` exists, CHK-067 applies.
 
-The consequence is stated once, here, and cited elsewhere: **no skill can claim conformance to core 0.1 until both a validator and a harness exist** (PS-CNF-001). Fixtures are verified meanwhile by the manual procedure of section 3.5, which supports review of the schemas but no claim. Core operations in 0.x may use any conforming validator the operator supplies (section 3.3; [EXECUTION-PRINCIPLES](EXECUTION-PRINCIPLES.md) section 3).
+The tools are written in TypeScript on Node LTS, and work on the reference skills of INTENT Phase 3 waits for the resolver as well as the rest of the validator (ADR-0005, approved).
+
+The consequence is stated once, here, and cited elsewhere: **no skill can claim conformance to core 0.1 until both a validator and a harness exist** (PS-CNF-001). No harness exists, and a check the validator does not implement cannot be run. Fixtures are verified as section 3.5 describes, which supports review of the schemas but no claim. Core operations in 0.x may use any conforming validator the operator supplies (section 3.3; [EXECUTION-PRINCIPLES](EXECUTION-PRINCIPLES.md) section 3).
 
 ## 12. Self-checks on this repository
 
@@ -705,7 +711,7 @@ These checks apply to the Pat Stack repository itself, not to skills. They keep 
 | CHK-064 | ADR front matter validates; proposed and approved field rules hold; required body headings present; index matches files. | PS-GEN-012 |
 | CHK-065 | Every core document starts with the status block. | PS-GEN-004 |
 | CHK-066 | No committed document cites an uncommitted planning document as a source; every ADR named in a proposed marker exists; every open question in `docs/adr/README.md` maps to an ADR. | PS-GEN-003 |
-| CHK-067 | (applies once `tools/` exists) Each Pat Stack tool emits JSON, uses exit codes `0`, `1`, `2`, and takes the evaluation date as an input. | PS-EXE-011 |
+| CHK-067 | Each Pat Stack tool emits JSON, uses exit codes `0`, `1`, `2`, and takes the evaluation date as an input. | PS-EXE-011 |
 
 ## Requirements index
 
