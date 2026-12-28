@@ -126,6 +126,13 @@ describe('checkManifest', () => {
       '/lifecycle/execute/steps',
     ],
     [
+      'a tool path that hides ".." behind "#"',
+      (m) => (m.tools[0].path = 'a#/../../x'),
+      'CHK-005',
+      'path-segment',
+      '/tools/0/path',
+    ],
+    [
       'an absolute template path',
       (m) => (m.contracts[0].template = '/etc/REVIEW.md'),
       'CHK-005',
@@ -283,6 +290,20 @@ describe('checkManifest', () => {
     expect(checks.filter((c) => c.check !== 'CHK-004')).toEqual(
       IDS.filter((id) => id !== 'CHK-004').map(notApplicable),
     );
+  });
+
+  it('still reports YAML violations against another core version', () => {
+    const { data, violations } = readYaml('patstack: skill-manifest/0.2\nid: &a x\n');
+    const checks = check(data, violations);
+    expect(violations).toHaveLength(1);
+    expect(byId(checks, 'CHK-002')).toEqual(
+      result(
+        'CHK-002',
+        violations.map((v) => ({ ...v, assertion: 'schema' })),
+      ),
+    );
+    expect(byId(checks, 'CHK-005')).toEqual(notApplicable('CHK-005'));
+    expect(failedChecks(checks)).toEqual(['CHK-004']);
   });
 
   it.each([undefined, 'contract/0.2', 1])('cannot judge the core version of tag %j', (tag) => {

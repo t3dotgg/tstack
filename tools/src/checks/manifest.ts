@@ -69,7 +69,8 @@ function paths(manifest: Mapping): Text[] {
 
 function checkPaths(manifest: Mapping): Violation[] {
   return paths(manifest).flatMap(({ value, pointer }) => {
-    const path = value.split('#', 1)[0] ?? '';
+    // Only a `steps` path has a fragment; elsewhere "#" is part of the path.
+    const path = pointer.startsWith('/lifecycle/') ? (value.split('#', 1)[0] ?? '') : value;
     return path.startsWith('/') || path.split('/').includes('..')
       ? [violation('path-segment', pointer, `"${value}" must stay inside the package`)]
       : [];
@@ -224,8 +225,18 @@ export function checkManifest(
   const run = (check: string, violations: () => Violation[], notChecked?: string[]) =>
     incompatible ? notApplicable(check) : result(check, violations(), notChecked);
 
+  // YAML is read before the version is known (KNOWLEDGE-RESOLUTION section 7.1), so its
+  // violations stand under any version; the schema's do not.
+  const syntax =
+    incompatible && !yaml.length
+      ? notApplicable('CHK-002')
+      : result(
+          'CHK-002',
+          [...yaml, ...(incompatible ? [] : schema)].map((v) => ({ ...v, assertion: 'schema' })),
+        );
+
   return [
-    run('CHK-002', () => [...yaml, ...schema].map((v) => ({ ...v, assertion: 'schema' }))),
+    syntax,
     coreVersion,
     run('CHK-005', () => checkPaths(manifest), ['path-exists', 'steps-anchor']),
     run('CHK-006', () => checkPrimary(manifest)),
