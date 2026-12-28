@@ -11,7 +11,6 @@ import {
   questionsOf,
   stagesOf,
   writesOf,
-  writtenBy,
 } from './report-data.ts';
 
 // PS-SKL-001.
@@ -77,7 +76,10 @@ function skipProblem(report: Mapping, entry: Entry, index: number): string | nul
     }
     // PS-SKL-051.
     const last = stages.findIndex(isStage('validate'));
-    if (!stages.slice(last).some(isStage('persist')) && !isCutShort(report)) {
+    const hasFinal = stages
+      .slice(last)
+      .some((e) => isStage('persist')(e) && !isSkippedFor(e, 'nothing-to-persist'));
+    if (!hasFinal && !isCutShort(report)) {
       return 'no final "persist" entry follows to write what this one deferred';
     }
   }
@@ -157,8 +159,12 @@ function modesFor(type: string, report: Mapping): string[] {
       ? 'contract-execution'
       : bootstrap;
 
-  // By its path alone: an invalid contract does not say what it is.
-  const contracts = loaded.filter((s) => s['path'] === primaryPath(type));
+  // An invalid contract does not say what it is, so it is known by its path alone.
+  const contracts = loaded.filter(
+    (s) =>
+      s['path'] === primaryPath(type) &&
+      (s['valid'] !== true || (s['kind'] === 'contract' && s['contract'] === type)),
+  );
   const trusted = contracts.find((s) => s['trust'] === 'trusted');
   const provisional = contracts.find((s) => s['trust'] === 'provisional');
   const isAdmitted = questionsOf(report).some((q) => {
@@ -214,24 +220,39 @@ const verificationOf = (report: Mapping): Entry[] =>
 const declaredChecks = (manifest: Mapping | null): Mapping[] =>
   entries(manifest?.['verification'], '/verification').map((c) => c.value);
 
-const isBootstrapMode = (mode: unknown): boolean =>
-  mode === 'raw-bootstrap' || mode === 'policy-bootstrap';
+/**
+ * Whether the operator refused the bootstrap proposal, which ends the run (PS-BST-009), or
+ * `null` when the report does not show it.
+ */
+function isBootstrapRefused(report: Mapping, manifest: Mapping | null): boolean | null {
+  if (report['mode'] !== 'raw-bootstrap' && report['mode'] !== 'policy-bootstrap') return false;
+  if (!manifest) return null;
+  const type = primaryType(manifest);
+  if (type === null) return false;
+  const path = primaryPath(type);
 
-/** Whether the operator refused the bootstrap proposal, which ends the run (PS-BST-009). */
-function isBootstrapRefused(report: Mapping, manifest: Mapping | null): boolean {
-  const type = manifest && primaryType(manifest);
-  const persist = stagesOf(report).find((e) => e.value['stage'] === 'persist');
-  // An empty proposal is not shown, and "persist" is skipped.
-  if (!type || !isBootstrapMode(report['mode']) || persist?.value['status'] === 'skipped') {
-    return false;
-  }
-  // The proposal is approved before anything else (PS-BST-053).
+  // An empty proposal is not shown: the first "persist" is skipped, and a later one that ran
+  // asked about something else.
+  const persists = stagesOf(report).filter((e) => e.value['stage'] === 'persist');
+  const isShown = (e: Entry): boolean => e.value['status'] !== 'skipped';
+  if (persists[0] && !isShown(persists[0]) && persists.some(isShown)) return false;
+
   const first = questionsOf(report)
-    .filter((q) => q.value['kind'] === 'approval')
+    .filter((q) => q.value['kind'] === 'approval' && q.value['target'] === path)
     .find((q) => answerOf(q)['selected'] !== 'modify');
-  if (first?.value['target'] !== primaryPath(type)) return false;
-  const { source, selected } = answerOf(first);
-  return source === 'human' && selected === 'reject';
+  const { source, selected } = first ? answerOf(first) : {};
+  if (source !== 'human' || selected !== 'reject') return false;
+
+  // The proposal can be empty when the file is approved and only not admitted
+  // (BOOTSTRAP-PROTOCOL section 7).
+  const isUnadmitted = entries(report['sources'], '/sources').some(
+    ({ value }) =>
+      value['path'] === path &&
+      value['trust'] === 'provisional' &&
+      value['valid'] === true &&
+      value['status'] === 'approved',
+  );
+  return isUnadmitted ? null : true;
 }
 
 /** The outcomes that the rest of the report allows (PS-SKL-008). */
@@ -241,7 +262,10 @@ function outcomesOf(
   required: ReadonlySet<unknown>,
 ): string[] {
   const stages = stagesOf(report);
-  if (stages.some((e) => isSkippedFor(e, 'cancelled')) || isBootstrapRefused(report, manifest)) {
+  if (
+    stages.some((e) => isSkippedFor(e, 'cancelled')) ||
+    isBootstrapRefused(report, manifest) === true
+  ) {
     return ['cancelled'];
   }
 
@@ -276,16 +300,17 @@ function isRepositoryCommand(
   if (typeof source === 'string' && source.startsWith('repo:')) return true;
   // Leaving `source` out, or naming another one, must not hide the record.
   const topic = declaredChecks(manifest).find((c) => c['id'] === check)?.['command_topic'];
-  const item = entries(report['resolved'], '/resolved')
-    .filter((r) => topic !== undefined && r.value['topic'] === topic)
-    .map((r) => String(r.value['source']))
-    .find((resolved) => resolved.startsWith('repo:'));
-  if (item === undefined) return false;
+  if (topic === undefined) return false;
+  const sources = entries(report['resolved'], '/resolved')
+    .filter((r) => r.value['topic'] === topic)
+    .map((r) => String(r.value['source']));
+  if (!sources.length) return null;
+  const record = sources.find((resolved) => resolved.startsWith('repo:'));
+  if (record === undefined || sources.includes(String(source))) return false;
   // `resolved` is as the run left it, so a final "persist" can have come after the command.
   const last = stagesOf(report).at(-1)?.value;
-  const isWritten = writesOf(report).some((w) => writtenBy(w).some((i) => i.value === item));
-  if (last?.['stage'] !== 'persist' || last['status'] === 'skipped' || !isWritten) return true;
-  return typeof source === 'string' ? false : null;
+  const isWritten = writesOf(report).some((w) => record.startsWith(`${String(w.value['path'])}#`));
+  return last?.['stage'] === 'persist' && last['status'] !== 'skipped' && isWritten ? null : true;
 }
 
 const commandsRun = (report: Mapping): Entry[] =>
@@ -351,7 +376,7 @@ export function outcomeGaps(report: Mapping, manifest: Mapping | null): string[]
   const isUnattended = report['interactive'] === false;
   return [
     ...(manifest ? [] : ['declared-checks']),
-    ...(!manifest && isBootstrapMode(report['mode']) ? ['refused-bootstrap'] : []),
+    ...(isBootstrapRefused(report, manifest) === null ? ['refused-bootstrap'] : []),
     ...(isUnattended && origins.includes(true) ? ['allow-repo-commands'] : []),
     ...(origins.includes(null) ? ['command-source'] : []),
   ];

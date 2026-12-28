@@ -220,6 +220,15 @@ describe('stages', () => {
       [],
     ],
     [
+      'rejects a deferred write when the final persist had nothing to write',
+      '001',
+      (r) => {
+        reentry(skipped('persist', 'deferred'))(r);
+        r.stages.push(skipped('persist', 'nothing-to-persist'));
+      },
+      [['skip-reason', '/stages/6']],
+    ],
+    [
       'rejects a deferred write that nothing followed',
       '001',
       reentry(skipped('persist', 'deferred')),
@@ -418,6 +427,18 @@ describe('mode', () => {
       [],
     ],
     ['rejects contract-execution on a proposed contract', '001', proposed, [['mode', '/mode']]],
+    [
+      'rejects contract-execution on a contract of another type',
+      '001',
+      (r) => (repoContract(r).contract = 'architecture'),
+      [['mode', '/mode']],
+    ],
+    [
+      'rejects contract-execution on a baseline',
+      '001',
+      (r) => (repoContract(r).kind = 'baseline'),
+      [['mode', '/mode']],
+    ],
     [
       'rejects contract-execution on an invalid contract',
       '001',
@@ -795,17 +816,24 @@ describe('questions', () => {
 
 describe('writes', () => {
   const unapproved: Found = [['write-approval', '/writes/0/approval']];
+  it.each<[string, Found]>([
+    ['user:profiles/organization/acme-eng/REVIEW.md', [['write-scope', '/writes/0/scope']]],
+    ['user:profiles/team/platform/REVIEW.md', [['write-scope', '/writes/0/scope']]],
+    ['user:./profiles/team/platform/REVIEW.md', [['write-scope', '/writes/0/scope']]],
+    ['user:profiles//organization/./acme-eng/REVIEW.md', [['write-scope', '/writes/0/scope']]],
+    ['user:Profiles/Team/platform/REVIEW.md', [['write-scope', '/writes/0/scope']]],
+    ['user:profiles.md', []],
+    ['user:notes/profiles/team/REVIEW.md', []],
+  ])('CHK-045: knows a profile by its place in the user root: %s', (path, expected) => {
+    const checks = check('002', (r) => {
+      r.writes[0].path = path;
+      r.writes[0].scope = 'user';
+      r.questions[1].target = path;
+    });
+    expect(violations(checks, 'CHK-045')).toEqual(expected);
+  });
+
   cases('CHK-045', [
-    [
-      'rejects a write into a profile named by its place in the user root',
-      '002',
-      (r) => {
-        r.writes[0].path = 'user:profiles/organization/acme-eng/REVIEW.md';
-        r.writes[0].scope = 'user';
-        r.questions[1].target = 'user:profiles/organization/acme-eng/REVIEW.md';
-      },
-      [['write-scope', '/writes/0/scope']],
-    ],
     ['accepts an approved write', '002', () => undefined, []],
     [
       'rejects a team write',
@@ -897,6 +925,16 @@ describe('writes', () => {
         r.overridden = [{ item: 'user:REVIEW.md#PREF-002', by: 'task:Q-001' }];
       },
       [],
+    ],
+    [
+      'follows a written item to the one that displaced it',
+      '002',
+      (r) => {
+        r.questions[0].answer.scope = 'task';
+        r.resolved[0].source = 'user:REVIEW.md#PREF-002';
+        r.overridden = [{ item: 'repo:REVIEW.md#REV-004', by: 'user:REVIEW.md#PREF-002' }];
+      },
+      [['task-answer-written', '/writes/0/items/3']],
     ],
     [
       'rejects it when the drift was only deferred',
@@ -997,6 +1035,20 @@ describe('writes', () => {
         ),
     ],
     ['the baseline that a bootstrap adopts', (r) => (r.questions[0].reason = 'reopened')],
+    [
+      'the repair or migration of the file',
+      (r) =>
+        r.sources.push({
+          path: 'repo:REVIEW.md',
+          trust: 'trusted',
+          valid: false,
+          loaded_in: 'discover',
+        }),
+    ],
+    [
+      'the correction of an item',
+      (r) => r.findings.push({ id: 'F-009', kind: 'knowledge-gap', code: 'correction' }),
+    ],
   ])('CHK-046: does not blame a task answer for what may come from %s', (_, mutate) => {
     const found = byId(
       check('002', (r) => {
@@ -1017,6 +1069,20 @@ describe('writes', () => {
     [
       'a drift answer that changes no item',
       (r) => r.questions.push(answered('task.drift.f-001', 'drift', 'defer')),
+    ],
+    [
+      'another invalid file',
+      (r) =>
+        r.sources.push({
+          path: 'repo:ARCHITECTURE.md',
+          trust: 'trusted',
+          valid: false,
+          loaded_in: 'discover',
+        }),
+    ],
+    [
+      'another knowledge gap',
+      (r) => r.findings.push({ id: 'F-009', kind: 'knowledge-gap', code: 'contract-missing' }),
     ],
   ])('CHK-046: blames a task answer in spite of %s', (_, mutate) => {
     const checks = check('002', (r) => {
@@ -1142,6 +1208,21 @@ describe('outcome', () => {
       wrong,
     ],
     [
+      'rejects it after the approval of another file',
+      '009',
+      refused(proposal('approve', { target: 'user:REVIEW.md' }), proposal('reject')),
+      wrong,
+    ],
+    [
+      'rejects it although no persist is said to have run',
+      '009',
+      (r) => {
+        refused(proposal('reject'))(r);
+        r.stages[3] = skipped('persist', 'nothing-to-persist');
+      },
+      wrong,
+    ],
+    [
       'accepts the refusal of another write',
       '009',
       refused(proposal('approve'), proposal('reject')),
@@ -1165,10 +1246,42 @@ describe('outcome', () => {
       (r) => {
         refused(proposal('reject'))(r);
         r.stages[3] = skipped('persist', 'nothing-to-persist');
+        reentry(completed('persist'))(r);
       },
       [],
     ],
   ]);
+
+  it.each<[string, Source, string[]]>([
+    ['the approved contract of the working tree', { status: 'approved' }, ['refused-bootstrap']],
+    ['a proposed one', { status: 'proposed' }, []],
+    ['an invalid one', { valid: false }, []],
+  ])('CHK-047: knows that a proposal can be empty for %s', (_, fields, gaps) => {
+    const found = byId(
+      check('009', (r) => {
+        refused(proposal('reject'))(r);
+        r.sources.push({
+          path: 'repo:REVIEW.md',
+          trust: 'provisional',
+          valid: true,
+          loaded_in: 'discover',
+          kind: 'contract',
+          contract: 'review',
+          ...fields,
+        });
+      }),
+      'CHK-047',
+    );
+    expect(found.not_checked).toEqual(gaps);
+    expect(found.violations.map((v) => v.assertion)).toEqual(gaps.length ? [] : ['outcome']);
+  });
+
+  it('CHK-047: knows no bootstrap proposal of a skill without a primary contract', () => {
+    const skill = { ...manifest(), contracts: [{ contract: 'review', role: 'consumed' }] };
+    const found = byId(check('009', refused(proposal('reject')), skill), 'CHK-047');
+    expect(found.violations).toEqual([]);
+    expect(found.not_checked).toEqual([]);
+  });
 
   it('CHK-047: cannot recognize a bootstrap proposal without a manifest', () => {
     const found = byId(check('009', refused(proposal('reject')), null), 'CHK-047');
@@ -1194,6 +1307,8 @@ describe('outcome', () => {
     ['alone', [writeOf('REV-005')]],
     ['with another item', [writeOf('REV-004', 'REV-005')]],
     ['after another write', [writeOf('REV-004'), writeOf('REV-005')]],
+    ['in a write that lists no item', [writeOf()]],
+    ['after a write of another file', [{ ...writeOf('A-1'), path: 'user:A.md' }, writeOf()]],
   ])(
     'CHK-047: cannot tell the source of a command whose record was written last, %s',
     (_, writes) => {
@@ -1203,12 +1318,49 @@ describe('outcome', () => {
     },
   );
 
+  it.each<[string, Mutation]>([
+    ['no source', (r) => delete r.verification[0].source],
+    ['a source that resolves nothing', (r) => (r.verification[0].source = 'user:X.md#PREF-001')],
+  ])('CHK-047: cannot tell where a command came from when it has %s', (_, mutate) => {
+    const found = byId(
+      check('001', (r) => {
+        r.resolved.pop();
+        mutate(r);
+      }),
+      'CHK-047',
+    );
+    expect(found.violations).toEqual([]);
+    expect(found.not_checked).toEqual(['command-source']);
+  });
+
+  it('CHK-047: does not believe another source when the record was written last', () => {
+    const found = byId(
+      check('008', (r) => {
+        wroteLast(writeOf('REV-005'))(r);
+        r.verification[0].source = 'user:REVIEW.md#PREF-001';
+      }),
+      'CHK-047',
+    );
+    expect(found.violations).toEqual([]);
+    expect(found.not_checked).toEqual(['command-source']);
+  });
+
   const unapproved: Found = [['unapproved-command', '/verification/0/approval']];
   cases('CHK-047', [
     [
-      'rejects a command when the last write was of another record',
+      'accepts the user command when the topic resolves differently for other paths',
       '008',
-      wroteLast(writeOf('REV-004')),
+      (r) => {
+        r.verification[0].source = 'user:REVIEW.md#PREF-001';
+        delete r.verification[0].approval;
+        r.resolved.push({ topic: 'review.verify-command', source: 'user:REVIEW.md#PREF-001' });
+      },
+      [],
+    ],
+    [
+      'rejects a command when the last write was of another file',
+      '008',
+      wroteLast({ ...writeOf('REV-005'), path: 'user:REVIEW.md' }),
       unapproved,
     ],
     [

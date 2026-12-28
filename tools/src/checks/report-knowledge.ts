@@ -1,5 +1,6 @@
 // What a run asked, wrote and relied on, as its report tells it (core/CONFORMANCE.md section 2.4).
 
+import { posix } from 'node:path';
 import { hasForm } from '../schemas.ts';
 import type { Violation } from '../types.ts';
 import {
@@ -179,8 +180,11 @@ export function checkQuestionStages(report: Mapping): Violation[] {
 /** The scope that a path is in, among those a run may write. */
 function writableScope(path: string): string | null {
   if (path.startsWith('repo:')) return 'repository';
-  // A profile belongs to its team or organization, wherever it is installed (PS-AUT-010).
-  return /^user:(?!profiles\/(organization|team)\/)/.test(path) ? 'user' : null;
+  if (!path.startsWith('user:')) return null;
+  // A profile belongs to its team or organization, wherever it is installed (PS-AUT-010). Many
+  // disks do not tell `Profiles` from `profiles`.
+  const place = posix.normalize(path.slice('user:'.length));
+  return /^profiles\/(organization|team)\//i.test(place) ? null : 'user';
 }
 
 /** CHK-045, invariant I6. */
@@ -221,25 +225,30 @@ export function checkWrites(report: Mapping): Violation[] {
 
 /** The topics that an item holds, as far as the report shows them. */
 function topicsOf(item: string, report: Mapping): Set<string> {
-  const resolved = entries(report['resolved'], '/resolved')
-    .filter((r) => r.value['source'] === item)
-    .flatMap((r) => field(r, 'topic'));
-  // An answer kept for the user goes on resolving its topic, and displaces the item it became.
-  const answers = entries(report['overridden'], '/overridden')
+  // What displaces an item resolves the same topic.
+  const displacing = entries(report['overridden'], '/overridden')
     .filter((o) => o.value['item'] === item)
     .map((o) => o.value['by']);
-  const displaced = questionsOf(report)
-    .filter((q) => answers.includes(`task:${String(q.value['id'])}`))
-    .flatMap((q) => field(q, 'topic'));
-  return new Set([...resolved, ...displaced].map((t) => t.value));
+  const sources = [item, ...displacing];
+  return new Set(
+    [
+      ...entries(report['resolved'], '/resolved').filter((r) =>
+        sources.includes(r.value['source']),
+      ),
+      ...questionsOf(report).filter((q) => sources.includes(`task:${String(q.value['id'])}`)),
+    ]
+      .flatMap((entry) => field(entry, 'topic'))
+      .map((topic) => topic.value),
+  );
 }
 
 /** Whether something other than the answers on its topic can have produced a written item. */
 function hasOtherOrigin(write: Entry, answers: Entry[], report: Mapping): boolean {
+  const { path } = write.value;
   const isLasting = (question: Entry): boolean => {
     const { selected } = answerOf(question);
     const { kind, reason, target } = question.value;
-    if (kind === 'approval') return selected === 'modify' && target === write.value['path'];
+    if (kind === 'approval') return selected === 'modify' && target === path;
     return (
       (reason === 'conflict' && selected === 'change-item') ||
       (reason === 'drift' && (selected === 'adopt' || selected === 'keep'))
@@ -251,7 +260,15 @@ function hasOtherOrigin(write: Entry, answers: Entry[], report: Mapping): boolea
     stagesOf(report).some(
       ({ value }) => value['stage'] === 'bootstrap' && value['status'] === 'completed',
     );
-  return isAdopted || questionsOf(report).some(isLasting);
+  // A repair or a migration keeps the items of the file (PS-DEC-012, PS-DRF-010).
+  const isRepaired = entries(report['sources'], '/sources').some(
+    ({ value }) => value['path'] === path && value['valid'] === false,
+  );
+  // A corrected item comes from the evidence of the run (GOVERNANCE-DRIFT section 7).
+  const isCorrected = entries(report['findings'], '/findings').some(
+    ({ value }) => value['code'] === 'correction',
+  );
+  return isAdopted || isRepaired || isCorrected || questionsOf(report).some(isLasting);
 }
 
 interface TaskOnly {
