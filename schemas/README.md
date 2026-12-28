@@ -4,7 +4,7 @@
 - Normative: no
 - Core version: 0.1
 
-This directory holds the JSON Schemas of Pat Stack core 0.1 and the fixtures that pin their behaviour. The schemas are part of the core (they are released with `core/` under one core version, PS-GEN-006), but this README is informative: it explains how the schemas are organized, what they enforce, and how the fixtures were built and verified. The schemas are a draft, like the rest of core 0.1, and a proposal except where they encode the document representation decided by ADR-0006 and the manifest format decided by ADR-0008. Only ADR-0001 to ADR-0006, ADR-0008 and ADR-0025 are decisions; every design choice the schemas encode that depends on a proposed ADR is named below and in each schema's `$comment`.
+This directory holds the JSON Schemas of Pat Stack core 0.1 and the fixtures that pin their behaviour. The schemas are part of the core (they are released with `core/` under one core version, PS-GEN-006), but this README is informative: it explains how the schemas are organized, what they enforce, and how the fixtures are built and verified. The schemas are a draft, like the rest of core 0.1, and a proposal except where they encode the document representation decided by ADR-0006 and the manifest format decided by ADR-0008. Only ADR-0001 to ADR-0006, ADR-0008 and ADR-0025 are decisions; every design choice the schemas encode that depends on a proposed ADR is named below and in each schema's `$comment`.
 
 ## Contents
 
@@ -17,7 +17,7 @@ This directory holds the JSON Schemas of Pat Stack core 0.1 and the fixtures tha
 - [EXPECTATIONS.json](#expectationsjson)
 - [How the expected results were established](#how-the-expected-results-were-established)
 - [Validating a Markdown document](#validating-a-markdown-document)
-- [How the fixtures were verified in this phase](#how-the-fixtures-were-verified-in-this-phase)
+- [How the fixtures are verified](#how-the-fixtures-are-verified)
 - [Changing a schema](#changing-a-schema)
 
 ## The schemas
@@ -173,16 +173,11 @@ A contract, baseline, template or reference standard is not a JSON or YAML docum
 
 The checks on the body (headings, rule lines, item ids, topics) are the document checks CHK-019 to CHK-034 in [CONFORMANCE section 2.3](../core/CONFORMANCE.md#23-document-checks); no schema covers them.
 
-## How the fixtures were verified in this phase
+## How the fixtures are verified
 
-ADR-0003 forbids committing tooling in this phase, not using it, so the fixtures were verified with off-the-shelf software that stays outside the repository:
+`pnpm verify`, run in `tools/`, checks every fixture except the run reports against `EXPECTATIONS.json`. To add one, add the file and its entry, update the fixture count that `tools/test/fixtures.test.ts` expects, and run the command. Run reports keep the manual procedure of [CONFORMANCE section 3.5](../core/CONFORMANCE.md#35-verifying-fixtures) until the validator handles them.
 
-1. Every schema was checked against the draft 2020-12 metaschema, and every `$ref` was resolved through a registry preloaded with the six URNs.
-2. YAML fixtures and front matter were parsed with a YAML 1.2 core-schema parser configured to reject duplicate keys, with anchors, aliases, tags, merge keys, multi-document streams and non-string keys rejected on top. Markdown fixtures were split by a throwaway implementation of the extraction grammar.
-3. Every fixture was validated with a Python draft 2020-12 validator, and the schema results were cross-checked with a second, JavaScript draft 2020-12 validator compiling every pattern as a Unicode ECMA-262 regular expression; the two agreed on every fixture.
-4. The checks in the table above were run by a throwaway script on every fixture, and both `schema_valid` and `failed_checks` matched `EXPECTATIONS.json` for the initial 99 fixtures. The script was itself tested by mutating valid fixtures and confirming that the expected checks fail. For the four fixtures added in review (`valid/contract/009` and `010`, `invalid/contract/023`, `valid/run-report/010`), `schema_valid` was confirmed the same way, a throwaway script ran CHK-024, CHK-025, CHK-026, CHK-028 and CHK-030 on the contracts, and the remaining checks were established by inspection. For the six fixtures added with the decision of ADR-0006 (`valid/contract/011` to `014`, `invalid/contract/024` and `025`), `schema_valid` was confirmed the same way, and CHK-023 was run on every contract and baseline fixture by a throwaway implementation of the rule-line grammar. For `valid/run-report/011`, added with ADR-0025, `schema_valid` was confirmed the same way and the checks were established by inspection. For the six fixtures of ADR-0006, CHK-019, CHK-022, CHK-025 and CHK-027 were also established by inspection.
-
-The exact commands, tool versions and output summary are recorded in the pull request description that introduced the fixtures. None of this is a Pat Stack validator: no skill can claim core 0.1 conformance until a validator and a behavioural harness exist (PS-CNF-001, ADR-0003).
+The fixtures that predate the validator were verified by hand, with software that stayed outside the repository: two draft 2020-12 validators (Python and JavaScript) that agreed on every fixture, throwaway scripts for the grammars and static checks, and inspection for the rest. The commands and versions are recorded in the pull request descriptions. None of this supports a conformance claim (PS-CNF-001).
 
 ## Changing a schema
 

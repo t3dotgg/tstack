@@ -24,7 +24,7 @@ It cites, and never restates:
 - the compatibility rule and the core in force (PS-PKG-008, [SKILL-PACKAGE](SKILL-PACKAGE.md));
 - the recognition of Pat Stack documents by their schema tag (PS-KNR-002, [KNOWLEDGE-RESOLUTION](KNOWLEDGE-RESOLUTION.md));
 - the evaluation date and the run context (PS-KNR-013);
-- the conventions of future Pat Stack tools (PS-EXE-011, [EXECUTION-PRINCIPLES](EXECUTION-PRINCIPLES.md)).
+- the conventions of Pat Stack tools (PS-EXE-011, [EXECUTION-PRINCIPLES](EXECUTION-PRINCIPLES.md)).
 
 ## Status
 
@@ -34,14 +34,14 @@ Core 0.1 as a whole is a draft. Apart from what ADR-0006 decides about document 
 |---|---|
 | [ADR-0001](../docs/adr/0001-licence.md) | The project is distributed under the MIT licence with a dual copyright notice. |
 | [ADR-0002](../docs/adr/0002-quarantine-tstack-prior-art.md) | The forked tstack skills are quarantined, untouched, under `reference/tstack/` as non-conforming prior art; `skills/` is reserved for conforming skills. |
-| [ADR-0003](../docs/adr/0003-specification-only-foundation.md) | This phase ships specifications, JSON Schemas and example fixtures only; no executable tooling is committed. |
+| [ADR-0003](../docs/adr/0003-specification-only-foundation.md) | The foundation phase ships specifications, JSON Schemas and example fixtures only, with no committed executable tooling. That phase is over. |
 | [ADR-0004](../docs/adr/0004-repository-layout.md) | The repository contains only directories with content; each later directory is added by the phase that needs it. |
 | [ADR-0005](../docs/adr/0005-tooling-language.md) | Pat Stack's tools are written in TypeScript on Node LTS, and the shared runtime is built before the reference skills. |
 | [ADR-0006](../docs/adr/0006-contract-representation.md) | Information contracts and baselines are Markdown with YAML-subset front matter; in `## Rules`, plain bullets are guidance and labelled ones are rules. |
 | [ADR-0008](../docs/adr/0008-manifest-format.md) | A skill declares its manifest in `patstack.yaml`, with its topics declared and the `resolve` and `persist` stages fixed to the core procedure. |
 | [ADR-0025](../docs/adr/0025-invalid-organization-baselines.md) | An invalid organization baseline blocks the run in `discover`. |
 
-Every other ADR is proposed. Because of ADR-0003, no validator and no behavioural harness exist yet, so no skill can claim conformance to core 0.1 until both exist (PS-CNF-001, [CONFORMANCE](CONFORMANCE.md) section 11). The core version stays `0.x` while any ADR the core depends on is proposed.
+Every other ADR is proposed. No behavioural harness exists yet, and the validator in `tools/` is partial, so no skill can claim conformance to core 0.1 (PS-CNF-001, [CONFORMANCE](CONFORMANCE.md) section 11). The core version stays `0.x` while any ADR the core depends on is proposed.
 
 ## Conventions
 

@@ -14,12 +14,13 @@ The principles behind the framework are in [MANIFESTO.md](MANIFESTO.md).
 
 ## Status
 
-Pat Stack is in its foundation phase, and nothing here is ready to use as a runtime.
+Pat Stack is at an early stage, and nothing here is ready to use as a runtime.
 
 - **Core 0.1 is a draft.** Apart from the document representation, the skill manifest format and the handling of invalid organization baselines, decided by [ADR-0006](docs/adr/0006-contract-representation.md), [ADR-0008](docs/adr/0008-manifest-format.md) and [ADR-0025](docs/adr/0025-invalid-organization-baselines.md), its normative text is a proposal. Each requirement that depends on an open design choice ends with a marker naming the proposed architecture decision record (ADR) that would settle it, for example `(proposed: ADR-0009)`.
 - **Only eight ADRs record decisions:** [ADR-0001](docs/adr/0001-licence.md) (licence), [ADR-0002](docs/adr/0002-quarantine-tstack-prior-art.md) (quarantine of the forked tstack skills), [ADR-0003](docs/adr/0003-specification-only-foundation.md) (a specification-only foundation), [ADR-0004](docs/adr/0004-repository-layout.md) (a repository layout that grows with its content), [ADR-0005](docs/adr/0005-tooling-language.md) (TypeScript tooling, built before the reference skills), [ADR-0006](docs/adr/0006-contract-representation.md) (Markdown contracts where plain bullets are guidance and labelled ones are rules), [ADR-0008](docs/adr/0008-manifest-format.md) (skill manifests in `patstack.yaml`) and [ADR-0025](docs/adr/0025-invalid-organization-baselines.md) (an invalid organization baseline blocks the run). ADR-0007 and ADR-0009 to ADR-0024 are proposals waiting for the maintainer.
-- **This phase ships specifications, JSON Schemas and example fixtures only** (ADR-0003). No validator, resolver, installer or behavioural harness is committed.
-- **No skill can claim conformance to core 0.1** until a validator and a behavioural harness exist ([CONFORMANCE section 11](core/CONFORMANCE.md#11-what-this-phase-does-not-ship-and-its-consequence)). The `skills/` directory is accordingly empty.
+- **What works now:** `patstack validate` checks skill manifests, contracts, baselines and decision records against the specification. [tools/README.md](tools/README.md) shows how to run it (Node 26 or later) and what it does not check.
+- **What does not exist yet:** checks of run reports and of a skill package as a whole, some document checks, discovery, the resolver, the drift detector, an installer and the behavioural harness. The specification-only phase ([ADR-0003](docs/adr/0003-specification-only-foundation.md)) is over, and the shared runtime, Phase 2 of [INTENT](docs/INTENT.md), has begun.
+- **No skill can claim conformance to core 0.1**: no behavioural harness exists and the validator is partial ([CONFORMANCE section 11](core/CONFORMANCE.md#11-what-this-phase-does-not-ship-and-its-consequence)). The `skills/` directory is accordingly empty.
 
 [docs/INTENT.md](docs/INTENT.md) records the author's intent: it explains where the design came from, and it is not a set of decisions.
 
@@ -80,7 +81,7 @@ If you want to build a skill, read the [authoring guide](docs/AUTHORING-GUIDE.md
 
 ## Repository map
 
-The tree as it exists in this phase:
+The tree as it exists today:
 
 ```
 README.md                  this file
@@ -97,6 +98,8 @@ schemas/                   JSON Schemas (draft 2020-12), released with the core
   fixtures/                valid and invalid examples, contexts, EXPECTATIONS.json
 skills/                    reserved for conforming skill packages; empty in core 0.1
   README.md
+tools/                     the document validator, `patstack validate` (TypeScript)
+  README.md                how to run it, and what it does not check
 docs/
   INTENT.md                the author's intent (background, not decisions)
   AUTHORING-GUIDE.md       building a skill from the specifications
@@ -107,7 +110,7 @@ reference/
   tstack/                  quarantined prior art, untouched (ADR-0002)
 ```
 
-Directories such as `tools/`, `adapters/`, `standards/`, `conformance/` and `examples/` do not exist yet. The layout, current and future, is decided by [ADR-0004](docs/adr/0004-repository-layout.md): each directory is added by the phase that needs it.
+Directories such as `adapters/`, `standards/`, `conformance/` and `examples/` do not exist yet. The layout, current and future, is decided by [ADR-0004](docs/adr/0004-repository-layout.md): each directory is added by the phase that needs it.
 
 ## How decisions are made
 
@@ -128,7 +131,7 @@ When you change the specifications:
 - Never renumber or reuse a requirement ID; number new requirements from `050` in the area of the document that owns them.
 - Mark every requirement that depends on a proposed ADR, and never describe a proposal as approved.
 - Propose a new design choice as an ADR from [the template](docs/adr/0000-template.md) rather than settling it in prose.
-- Do not commit executable tooling in this phase (ADR-0003). Verify fixtures with an off-the-shelf draft 2020-12 validator that stays uncommitted, and record the command and versions in the pull request description ([CONFORMANCE section 3.5](core/CONFORMANCE.md#35-verifying-fixtures-before-tooling-exists)).
+- Run `cd tools && pnpm verify` before opening a pull request. It checks every fixture except the run reports; verify those as [CONFORMANCE section 3.5](core/CONFORMANCE.md#35-verifying-fixtures) describes.
 - Do not edit anything under `reference/tstack/`.
 
 ## Licence
