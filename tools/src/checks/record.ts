@@ -4,7 +4,9 @@ import { isDeepStrictEqual } from 'node:util';
 import type { CheckResult, Violation } from '../types.ts';
 import {
   coreVersionCheck,
+  duplicates,
   entries,
+  field,
   isIncompatible,
   isMapping,
   relabel,
@@ -14,15 +16,16 @@ import {
 } from './data.ts';
 import { notApplicable, result } from './result.ts';
 
-/** CHK-027: the options a record names, and the value a choice takes from the selected one. */
+/** CHK-027: unique option ids, the options a record names, and the value a choice takes from the selected one. */
 export function checkOptions(record: unknown, line: number | null): Violation[] {
   if (!isMapping(record)) return [];
   const { kind, options, recommended, selected } = record;
   // Options of the wrong type are the schema's problem; absent ones leave nothing to name.
   if (options !== undefined && !Array.isArray(options)) return [];
-  const declared = entries(options, '/options').map((o) => o.value);
-  const named = (id: string) => declared.find((o) => o['id'] === id);
-  const found: Violation[] = [];
+  const declared = entries(options, '/options');
+  const named = (id: string) => declared.find((o) => o.value['id'] === id)?.value;
+  const ids = declared.flatMap((o) => field(o, 'id'));
+  const found = duplicates('duplicate-option', ids, line);
   const report = (assertion: string, key: string, message: string): void => {
     found.push(violation(assertion, `/${key}`, message, line));
   };
@@ -30,8 +33,15 @@ export function checkOptions(record: unknown, line: number | null): Violation[] 
   if (typeof recommended === 'string' && !named(recommended)) {
     report('recommended-option', 'recommended', `no option "${recommended}"`);
   }
-  // With `other` the value is the operator's own; the schema requires its text.
-  if (typeof selected !== 'string' || selected === 'other') return found;
+  if (typeof selected !== 'string') return found;
+  // With `other` any value is the operator's own, but a choice has to hold it (PS-DEC-011).
+  // The schema requires the text of `other`.
+  if (selected === 'other') {
+    if (kind === 'choice' && !Object.hasOwn(record, 'value')) {
+      report('option-value', 'value', `no value for "other"`);
+    }
+    return found;
+  }
 
   const option = named(selected);
   if (!option) {

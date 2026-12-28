@@ -61,9 +61,22 @@ describe('checkOptions', () => {
     ['a null option value', { selected: 'none', value: null }, []],
     ['the id where the option has a value', { selected: 'none', value: 'none' }, ['option-value']],
     ['selected without value', { selected: 'one' }, ['option-value']],
+    ['other without a value', { selected: 'other', other: 'x' }, ['option-value']],
+    ['other with a null value', { selected: 'other', other: 'x', value: null }, []],
     ['selected without options', { options: undefined, selected: 'one' }, ['selected-option']],
   ])('judges %s', (_, fields, expected) => {
     expect(assertions(checkOptions(choice(fields), 4))).toEqual(expected);
+  });
+
+  it('rejects two options with one id, whatever is selected', () => {
+    const options = [
+      { id: 'one', label: 'One', value: 1 },
+      { id: 'one', label: 'Two', value: 2 },
+    ];
+    expect(checkOptions(choice({ options, selected: 'one', value: 1 }), 4)).toMatchObject([
+      { assertion: 'duplicate-option', line: 4, pointer: '/options/1/id' },
+    ]);
+    expect(assertions(checkOptions(choice({ options }), null))).toEqual(['duplicate-option']);
   });
 
   it('reports the line it is given', () => {

@@ -45,6 +45,22 @@ export const violation = (
   pointer,
 });
 
+/** A violation for each string that an earlier one already holds. */
+export function duplicates(
+  assertion: string,
+  strings: Text[],
+  line: number | null = null,
+): Violation[] {
+  const seen = new Set<string>();
+  return strings.flatMap(({ value, pointer }) => {
+    if (!seen.has(value)) {
+      seen.add(value);
+      return [];
+    }
+    return [violation(assertion, pointer, `"${value}" is already used`, line)];
+  });
+}
+
 /** The contract type a topic or family belongs to: what precedes its first dot. */
 export const prefixOf = (topic: string): string => topic.replace(/\..*$/s, '');
 

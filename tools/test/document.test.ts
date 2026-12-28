@@ -236,6 +236,18 @@ describe('checkDocument', () => {
     expect(failedChecks(checks)).toEqual(['CHK-025']);
   });
 
+  it('rejects two options with one id in an embedded record', () => {
+    const options = 'options: [{ id: v, label: A, summary: a }, { id: v, label: B, summary: b }]';
+    const checks = run(
+      'contract',
+      contract('', record('REV-001', [options, 'selected: v', 'recommended: v', 'rationale: r'])),
+    );
+    expect(byId(checks, 'CHK-027').violations).toMatchObject([
+      { assertion: 'duplicate-option', line: 14, pointer: '/options/1/id' },
+    ]);
+    expect(failedChecks(checks)).toEqual(['CHK-027']);
+  });
+
   it('keeps the file line of a YAML violation in a record', () => {
     const checks = run('contract', contract('', record('REV-001', ['x-a: &a 1'])));
     expect(byId(checks, 'CHK-025').violations).toMatchObject([

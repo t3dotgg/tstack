@@ -4,6 +4,7 @@ import { escapeSegment, RESERVED_TOPIC_PREFIX } from '../schemas.ts';
 import type { CheckResult, Violation } from '../types.ts';
 import {
   coreVersionCheck,
+  duplicates,
   entries,
   field,
   isIncompatible,
@@ -19,18 +20,6 @@ import {
   type Text,
 } from './data.ts';
 import { notApplicable, result } from './result.ts';
-
-/** A violation for each string that an earlier one already holds. */
-function duplicates(assertion: string, strings: Text[]): Violation[] {
-  const seen = new Set<string>();
-  return strings.flatMap(({ value, pointer }) => {
-    if (!seen.has(value)) {
-      seen.add(value);
-      return [];
-    }
-    return [violation(assertion, pointer, `"${value}" is already used`)];
-  });
-}
 
 /** Every string of the manifest that names a file, as written. */
 function paths(manifest: Mapping): Text[] {
