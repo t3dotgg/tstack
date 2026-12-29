@@ -30,7 +30,10 @@ interface Report {
   stages: [Stage, Stage, Stage, Stage, Stage, Stage, ...Stage[]];
   sources: [Source, Source, Source, Source, Source, ...Source[]];
   instructions: unknown[];
-  resolved: [Loose<'topic' | 'source'>, ...Loose<'topic' | 'source'>[]];
+  resolved: [
+    Loose<'topic' | 'source' | 'applies_to'>,
+    ...Loose<'topic' | 'source' | 'applies_to'>[],
+  ];
   overridden: [unknown];
   questions: [Question, Question, ...Question[]];
   writes: [Write, ...Write[]];
@@ -617,7 +620,80 @@ describe('questions', () => {
       (r) => (r.writes[0].path = 'user:REVIEW.md'),
       [['resolved-topic', '/questions/0/topic']],
     ],
+    [
+      'accepts a question for the paths that a scoped item leaves open',
+      '006',
+      (r) => {
+        nits(r).applies_to = ['legacy/**'];
+        r.resolved.push({ topic: 'review.max-nits', source: 'task:Q-009' });
+        resolvedQuestion({})(r);
+      },
+      [],
+    ],
+    [
+      'accepts such a question without an answer',
+      '006',
+      (r) => {
+        nits(r).applies_to = ['legacy/**'];
+        resolvedQuestion({ answer: { source: 'none' } })(r);
+      },
+      [],
+    ],
+    [
+      'accepts a question for the paths where an exception waives the item',
+      '006',
+      (r) => {
+        r.resolved.push({
+          topic: 'review.max-nits',
+          source: 'task:Q-009',
+          applies_to: ['legacy/**'],
+        });
+        resolvedQuestion({})(r);
+      },
+      [],
+    ],
+    [
+      'accepts such a question when nothing resolves the topic there',
+      '006',
+      (r) => {
+        const { source: item } = nits(r);
+        r.overridden = [{ item, by: 'repo:REVIEW.md#REV-009' }];
+        resolvedQuestion({ answer: { source: 'none' } })(r);
+      },
+      [],
+    ],
+    [
+      'rejects a question when only another topic is resolved in parts',
+      '006',
+      (r) => {
+        r.resolved.push({ topic: 'review.other', source: 'task:Q-009', applies_to: ['legacy/**'] });
+        resolvedQuestion({})(r);
+      },
+      [['resolved-topic', '/questions/1/topic']],
+    ],
+    [
+      'rejects a second resolution that names no paths',
+      '006',
+      (r) => {
+        r.resolved.push({ topic: 'review.max-nits', source: 'task:Q-009' });
+        resolvedQuestion({})(r);
+      },
+      [['resolved-topic', '/questions/1/topic']],
+    ],
   ]);
+
+  it('CHK-042: says that it cannot tell which paths a question was about', () => {
+    const gaps = (mutate: Mutation) => byId(check('006', mutate), 'CHK-042').not_checked;
+    const inParts: Mutation = (r) => (nits(r).applies_to = ['legacy/**']);
+    expect(gaps(inParts)).toEqual([]);
+    expect(gaps(resolvedQuestion({}))).toEqual([]);
+    expect(
+      gaps((r) => {
+        inParts(r);
+        resolvedQuestion({})(r);
+      }),
+    ).toEqual(['question-paths']);
+  });
 
   const ask =
     (fields: object): Mutation =>
@@ -1584,6 +1660,23 @@ describe('sources', () => {
       (r.resolved[0].source = value);
   cases('CHK-050', [
     [
+      'rejects two resolutions of one topic for the same paths',
+      '002',
+      (r) => r.resolved.push({ topic: 'review.max-nits', source: 'task:Q-001' }),
+      [['resolved-twice', '/resolved/2/topic']],
+    ],
+    [
+      'accepts two resolutions of one topic when one of them names its paths',
+      '002',
+      (r) =>
+        r.resolved.push({
+          topic: 'review.max-nits',
+          source: 'task:Q-001',
+          applies_to: ['legacy/**'],
+        }),
+      [],
+    ],
+    [
       'rejects a path that leaves its root',
       '001',
       (r) => (r.sources[0].path = 'repo:docs/../../REVIEW.md'),
@@ -1805,10 +1898,12 @@ describe('findings', () => {
 
   it('CHK-052: agrees with the schema on the severity of every code', () => {
     for (const variant of variants) {
-      const accepted = (judge: (checks: CheckResult[], severity: string) => boolean) =>
-        ['blocking', 'warning', 'info'].filter((severity) =>
-          judge(check('001', finding({ ...variant, severity })), severity),
-        );
+      const results = ['blocking', 'warning', 'info'].map((severity) => ({
+        severity,
+        checks: check('001', finding({ ...variant, severity })),
+      }));
+      const accepted = (judge: (checks: CheckResult[]) => boolean) =>
+        results.filter(({ checks }) => judge(checks)).map(({ severity }) => severity);
       const bySeverityErrors = (checks: CheckResult[]) =>
         !byId(checks, 'CHK-053').violations.some((v) => v.pointer === '/findings/0/severity');
       const byCheck = (checks: CheckResult[]) => byId(checks, 'CHK-052').status === 'pass';

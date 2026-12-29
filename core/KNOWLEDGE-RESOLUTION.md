@@ -335,7 +335,7 @@ The asymmetry is deliberate: a requirement reaches every action it touches, and 
 
 ## 10. Resolution per topic
 
-Resolution gives each topic the run needs at most one value. A topic is resolved only by a decision record, a task answer, a task instruction or an accepted proposal item; rules carry no topic and resolve none.
+Resolution gives each topic the run needs at most one value for any one action. A topic is resolved only by a decision record, a task answer, a task instruction or an accepted proposal item; rules carry no topic and resolve none.
 
 ### 10.1 Algorithm
 
@@ -346,14 +346,16 @@ For each topic the task needs:
 3. **Observation.** Set aside every candidate whose authority is `observation`. It is never selected; it informs the context and recommendation of a question (section 11) and the content of proposals.
 4. **Exceptions.** For an action whose subject a valid exception covers (PS-AUT-008, PS-KNR-018), the waived mandatory item is not a candidate for that action; it is recorded in `overridden` with the exception as `by` (PS-AUT-005).
 5. **Contradiction or precedence.** When two remaining candidates contradict each other, the conflict table applies (PS-AUT-004). Otherwise precedence applies (PS-AUT-003).
-6. **Record.** The selected candidate becomes the topic's `resolved` entry (topic, source, authority, and value when the candidate has a machine value); every other candidate that is an effective item is recorded in `overridden` with the selected candidate as `by`. A displaced task answer, task instruction or proposal item is not an item reference, so it is not recorded in `overridden`; when it was displaced through a conflict, the conflict finding cites it (PS-AUT-004).
+6. **Record.** The selected candidate becomes a `resolved` entry of the topic (topic, source, authority, and value when the candidate has a machine value); every other candidate that is an effective item is recorded in `overridden` with the selected candidate as `by`. A displaced task answer, task instruction or proposal item is not an item reference, so it is not recorded in `overridden`; when it was displaced through a conflict, the conflict finding cites it (PS-AUT-004).
 7. **Unresolved.** A topic with no selectable candidate, or whose conflict is `blocked` or not yet answered, is unresolved. In an interactive run an unresolved topic leads to a question (section 11); in a non-interactive run the actions that need it are blocked unless PS-INT-011 lets the recommended option apply.
 
 A deviation (PS-AUT-014) selects the item the operator chose for this run; the other item is recorded in `overridden`. An answer `change-item` produces a superseding record written in `persist`, after which the topic is resolved again (section 12).
 
 Topics with prefix `task.` take candidates only from task answers and task instructions of the current run and are never conflict-checked (PS-INT-014). The topic `patstack.provisional` is not resolved here; its answer is consumed by PS-AUT-007.
 
-**PS-KNR-006** [trace] For each topic, resolution MUST select at most one item, task answer, task instruction or accepted proposal item by PS-AUT-003 and PS-AUT-004, MUST NOT select a candidate whose authority is `observation`, and MUST record every displaced effective item in `overridden`. (proposed: ADR-0010, ADR-0023)
+An item with `applies_to` is a candidate only for the actions it applies to (PS-KNR-018), and an exception removes one only for the actions it covers. So a topic can have one resolution for some paths and another, or none, for the rest. Each is its own `resolved` entry; an entry that holds for some paths only carries `applies_to` with the globs of the record or exception that limits it ([RUN-REPORT](RUN-REPORT.md) section 3). A question about the paths left open is not a question about a resolved topic, and it says which paths it concerns.
+
+**PS-KNR-006** [trace] For each topic and action, resolution MUST select at most one item, task answer, task instruction or accepted proposal item by PS-AUT-003 and PS-AUT-004, MUST NOT select a candidate whose authority is `observation`, and MUST record every displaced effective item in `overridden`. (proposed: ADR-0010, ADR-0023)
 
 ### 10.2 Rules are cumulative
 
@@ -448,7 +450,7 @@ Resolution is a function, not a conversation with the model. Its inputs are the 
 | PS-KNR-003 | trace | Every consulted source appears in `sources` with path token, trust and validity. | CHK-050 |
 | PS-KNR-004 | trace | Invalid sources are excluded entirely and reported with the code of the first failing step. | CHK-050, SCN-012, SCN-018, SCN-044 |
 | PS-KNR-005 | trace | Definition of an effective item. | SCN-015 |
-| PS-KNR-006 | trace | One selection per topic by AUT precedence and conflicts; never `observation`; displaced items in `overridden`. | SCN-004, SCN-005 |
+| PS-KNR-006 | trace | One selection per topic and action by AUT precedence and conflicts; never `observation`; displaced items in `overridden`. | CHK-050; SCN-004, SCN-005 |
 | PS-KNR-007 | trace | Resolution is a pure function of its inputs. | SCN-039 |
 | PS-KNR-008 | trace | Look up by exact topic before asking. | SCN-004 |
 | PS-KNR-009 | judged | Judge whether a found answer's `assumptions` still hold. | RUB-005 (SCN-019) |

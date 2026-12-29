@@ -66,6 +66,8 @@ An open decision, a `proposed` record in an approved information contract, does 
 
 **PS-INT-001** [trace] The agent MUST NOT ask a `decision` or `information` question about a topic that has an effective resolution, unless the question has `reason: reopened` and cites the resolving record.
 
+When the resolution covers only some of the paths the task concerns, the topic has none for the others (PS-KNR-006), and a question about those is allowed.
+
 ## 3. Question kinds and topics
 
 ### 3.1 The three kinds

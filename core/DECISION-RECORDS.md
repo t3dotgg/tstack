@@ -156,7 +156,7 @@ Supersession takes effect only through an `approved` record. A `proposed` record
 
 Supersession is within one document: `supersedes` and `superseded_by` hold item ids of the same file. A user preference displaced by a repository decision is not superseded; it is overridden for that run by precedence (PS-AUT-003) and stays in force everywhere else. A new record can supersede several records at once; each of them then names it in `superseded_by`.
 
-Because a superseded or revoked record is no longer effective (PS-KNR-005), a document keeps one effective record per topic while it accumulates the history of that topic. For this rule, whether a record is effective is evaluated at the evaluation date without regard to `applies_to`. A topic whose answer differs across parts of one repository is not supported in core 0.1.
+Because a superseded or revoked record is no longer effective (PS-KNR-005), a document keeps one effective record per topic while it accumulates the history of that topic. For this rule, whether a record is effective is evaluated at the evaluation date without regard to `applies_to`. So one document cannot answer a topic differently for different parts of a repository; core 0.1 does not support that. Two sources can: a repository record with `applies_to` and, for the other paths, a baseline, a preference or an answer (PS-KNR-006).
 
 **PS-DEC-004** [static] An `approved` record MUST NOT change except for `status` and `superseded_by`; a change of meaning MUST be a new record that `supersedes` it, and supersession references MUST be reciprocal, except the `supersedes` of a `proposed` record, which is pending until that record is `approved`.
 

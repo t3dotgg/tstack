@@ -19,6 +19,7 @@ import {
   checkTaskAnswers,
   checkWrites,
   hasWrites,
+  resolvedTopicGaps,
   taskAnswerGaps,
 } from './report-knowledge.ts';
 import {
@@ -51,7 +52,7 @@ export function checkReport(
   return [
     run('CHK-040', () => checkStages(report)),
     run('CHK-041', () => checkMode(report, manifest), modeGaps(report, manifest)),
-    run('CHK-042', () => checkResolvedTopics(report)),
+    run('CHK-042', () => checkResolvedTopics(report), resolvedTopicGaps(report)),
     run('CHK-043', () => checkQuestions(report)),
     run('CHK-044', () => checkQuestionStages(report)),
     run('CHK-045', () => checkWrites(report), hasWrites(report) ? ['items-shown'] : []),

@@ -32,10 +32,22 @@ const isDecision = ({ value }: Entry): boolean => value['kind'] === 'decision';
 const isAsking = (question: Entry): boolean =>
   isDecision(question) || question.value['kind'] === 'information';
 
+const resolvedOf = (report: Mapping): Entry[] => entries(report['resolved'], '/resolved');
+
+/** Whether the report shows that `topic` has a resolution that holds for some paths only. */
+function isResolvedInParts(topic: unknown, report: Mapping): boolean {
+  const resolutions = resolvedOf(report).filter((r) => r.value['topic'] === topic);
+  const displaced = entries(report['overridden'], '/overridden').map((o) => o.value['item']);
+  return resolutions.some(
+    // What an exception waives for some paths still resolves the topic for the others.
+    ({ value }) => value['applies_to'] !== undefined || displaced.includes(value['source']),
+  );
+}
+
 /** CHK-042, invariant I3. */
 export function checkResolvedTopics(report: Mapping): Violation[] {
   const questions = questionsOf(report);
-  const resolved = entries(report['resolved'], '/resolved').map((r) => r.value);
+  const resolved = resolvedOf(report).map((r) => r.value);
   // An answer that was written becomes the item that resolves its topic. So each written item
   // has the place of the question that approved it.
   const approved = new Map<string, number>();
@@ -49,6 +61,7 @@ export function checkResolvedTopics(report: Mapping): Violation[] {
   return questions.flatMap((question, asked) => {
     const { topic, reason, reopens } = question.value;
     if (!isAsking(question) || typeof topic !== 'string') return [];
+    if (isResolvedInParts(topic, report)) return [];
     const item = resolved
       .filter((r) => r['topic'] === topic && hasForm('item-ref', r['source']))
       .map((r) => String(r['source']))
@@ -67,6 +80,12 @@ export function checkResolvedTopics(report: Mapping): Violation[] {
         ];
   });
 }
+
+/** What the report cannot settle for CHK-042. */
+export const resolvedTopicGaps = (report: Mapping): string[] =>
+  questionsOf(report).some((q) => isResolvedInParts(q.value['topic'], report))
+    ? ['question-paths']
+    : [];
 
 function checkOptions({ value, pointer }: Entry): Violation[] {
   const { options, recommended, rationale } = value;
@@ -232,9 +251,7 @@ function topicsOf(item: string, report: Mapping): Set<string> {
   const sources = [item, ...displacing];
   return new Set(
     [
-      ...entries(report['resolved'], '/resolved').filter((r) =>
-        sources.includes(r.value['source']),
-      ),
+      ...resolvedOf(report).filter((r) => sources.includes(r.value['source'])),
       ...questionsOf(report).filter((q) => sources.includes(`task:${String(q.value['id'])}`)),
     ]
       .flatMap((entry) => field(entry, 'topic'))
@@ -376,7 +393,7 @@ function checkReference({ value, pointer }: Text, report: Mapping): Violation[] 
 /** CHK-050, invariant I11 and PS-RPT-004. */
 export function checkSources(report: Mapping): Violation[] {
   const used = [
-    ...entries(report['resolved'], '/resolved').flatMap((r) => field(r, 'source')),
+    ...resolvedOf(report).flatMap((r) => field(r, 'source')),
     ...entries(report['overridden'], '/overridden').flatMap((o) => [
       ...field(o, 'item'),
       ...field(o, 'by'),
@@ -400,8 +417,13 @@ export function checkSources(report: Mapping): Violation[] {
       ...field(q, 'target').filter(({ value }) => !value.startsWith('effects:')),
     ]),
   ];
+  const everywhere = resolvedOf(report).filter((r) => r.value['applies_to'] === undefined);
   return [
     ...used.flatMap((reference) => checkReference(reference, report)),
+    ...duplicates(
+      'resolved-twice',
+      everywhere.flatMap((r) => field(r, 'topic')),
+    ),
     // A finding can cite an item that the run could not use.
     ...cited
       .filter(({ value }) => !hasForm('item-ref', value))

@@ -43,8 +43,8 @@ const outcome = ({ schema_valid, checks }: DocumentResult) => ({
   failed_checks: failedChecks(checks),
 });
 
-it('has 120 fixtures', () => {
-  expect(expectations).toHaveLength(120);
+it('has 123 fixtures', () => {
+  expect(expectations).toHaveLength(123);
 });
 
 describe.each(expectations)('$path', (entry) => {
