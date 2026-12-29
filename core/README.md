@@ -178,7 +178,7 @@ A parser that applies YAML 1.1 rules (timestamps, `yes`, `no`, `on` and `off` as
 
 **PS-GEN-013** [trace] Extension keys MUST NOT affect authority, trust, scope, status or any core invariant: removing every `x-` key from every input of a run MUST leave its resolutions, questions, writes and outcome unchanged.
 
-**PS-GEN-010** [static] Versions and dates MUST be strings constrained by `pattern`; a schema or check MUST NOT rely on the `format` keyword, which draft 2020-12 treats as an annotation.
+**PS-GEN-010** [static] Versions and dates MUST be strings constrained by `pattern`; a schema or check MUST NOT rely on the `format` keyword, which draft 2020-12 treats as an annotation. Every date MUST be a day that exists in the calendar, which the `pattern` does not decide and static checks do.
 
 **PS-GEN-011** [static] Paths inside data documents MUST be POSIX paths, relative, and free of `..` segments.
 
@@ -282,10 +282,10 @@ Each row names a proposed ADR and the requirement areas in which at least one re
 | PS-GEN-004 | static | Every core document starts with the status block. | CHK-065 |
 | PS-GEN-005 | static | Machine identifiers match `common.schema.json`; the glossary lists identical enumerations. | CHK-060 |
 | PS-GEN-006 | static | Core documents and schemas share one core version. | CHK-060 |
-| PS-GEN-007 | static | Standalone data documents carry the schema tag; the kind selects the schema. | CHK-002, CHK-020 |
+| PS-GEN-007 | static | Standalone data documents carry the schema tag; the kind selects the schema. | CHK-002, CHK-020, CHK-025 |
 | PS-GEN-008 | static | YAML input follows the YAML subset with YAML 1.2 core-schema results. | CHK-002, CHK-020 |
 | PS-GEN-009 | static | Data objects are closed; extra keys start with `x-`. | CHK-011 |
-| PS-GEN-010 | static | Versions and dates are pattern-constrained strings; `format` is never relied on. | CHK-002 |
+| PS-GEN-010 | static | Versions and dates are pattern-constrained strings; `format` is never relied on; every date exists in the calendar. | CHK-002, CHK-020, CHK-025, CHK-053 |
 | PS-GEN-011 | static | Paths in data documents are POSIX, relative, without `..`. | CHK-005, CHK-050 |
 | PS-GEN-012 | static | ADR front matter is a valid decision record with the proposed or approved fields. | CHK-064 |
 | PS-GEN-013 | trace | Extension keys change no resolution, question, write or outcome. | SCN-039 |

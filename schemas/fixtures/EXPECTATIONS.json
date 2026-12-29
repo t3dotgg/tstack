@@ -320,6 +320,34 @@
     "description": "required: no is the string no under YAML 1.2, not a boolean."
   },
   {
+    "path": "invalid/skill-manifest/016-duplicate-contract.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-002"
+    ],
+    "requirements": [
+      "PS-PKG-002"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Two contracts[] entries of one contract type with different roles."
+  },
+  {
+    "path": "invalid/skill-manifest/017-duplicate-tool.yaml",
+    "schema": "skill-manifest",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-002"
+    ],
+    "requirements": [
+      "PS-PKG-002"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Two tools[] entries with one id and different paths."
+  },
+  {
     "path": "valid/contract/001-approved-review.md",
     "schema": "contract",
     "context": null,
@@ -513,6 +541,31 @@
     ],
     "evaluation_date": "2026-12-03",
     "description": "Rules after two markers and below a marker that is alone on its line; a wrapped line that cites a rule; an example record inside a longer fence; inline code that looks like a fence."
+  },
+  {
+    "path": "valid/contract/016-empty-checkbox.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-CNT-004",
+      "PS-CNT-013"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Empty checkboxes under Rules are guidance, not malformed labels."
+  },
+  {
+    "path": "valid/contract/017-rejected-supersession.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-DEC-004"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A rejected record keeps its supersedes; the record it named is unchanged and carries no superseded_by."
   },
   {
     "path": "invalid/contract/001-no-front-matter.md",
@@ -948,6 +1001,76 @@
     ],
     "evaluation_date": "2026-12-03",
     "description": "A complete rule under a heading other than ## Rules, where no agent would read it."
+  },
+  {
+    "path": "invalid/contract/033-impossible-date.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-020"
+    ],
+    "requirements": [
+      "PS-GEN-010"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "approved_on in the front matter is 30 February, which matches the date pattern but is no calendar date."
+  },
+  {
+    "path": "invalid/contract/034-duplicate-baseline-source.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-020"
+    ],
+    "requirements": [
+      "PS-CNT-001"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Two baselines[] entries name one source with different versions."
+  },
+  {
+    "path": "invalid/contract/035-schema-tag-in-embedded-record.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-025"
+    ],
+    "requirements": [
+      "PS-CNT-006"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "An embedded record carries a schema tag of its own."
+  },
+  {
+    "path": "invalid/contract/036-superseded-by-proposed.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-028"
+    ],
+    "requirements": [
+      "PS-DEC-004"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A record is superseded by one that is still proposed; the references are reciprocal."
+  },
+  {
+    "path": "invalid/contract/037-placeholder-in-front-matter.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-022"
+    ],
+    "requirements": [
+      "PS-CNT-011"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "approved_by of an approved contract is still a placeholder."
   },
   {
     "path": "valid/baseline/001-organization-review.md",
@@ -1403,6 +1526,20 @@
     "description": "derived_from.version 1.0 is a number under YAML 1.2."
   },
   {
+    "path": "invalid/decision-record/015-impossible-date.yaml",
+    "schema": "decision-record",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-025"
+    ],
+    "requirements": [
+      "PS-GEN-010"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "approved_on is 30 February, which matches the date pattern but is no calendar date."
+  },
+  {
     "path": "valid/run-report/001-contract-execution-no-questions.json",
     "schema": "run-report",
     "context": "code-review-manifest",
@@ -1847,5 +1984,19 @@
     ],
     "evaluation_date": "2026-12-03",
     "description": "Two resolutions of one topic, neither of which names the paths it is limited to."
+  },
+  {
+    "path": "invalid/run-report/017-impossible-date.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-053"
+    ],
+    "requirements": [
+      "PS-GEN-010"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "evaluation_date is 30 February, which matches the date pattern but is no calendar date."
   }
 ]

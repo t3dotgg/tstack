@@ -41,7 +41,7 @@ const LIST_MARKER =
 const BREAK = /^[ \t]*([-*])(?:[ \t]*\1){2,}[ \t]*$/;
 const ATTEMPTED_LABEL =
   // eslint-disable-next-line no-useless-escape -- verbatim from section 2.4 rule 5
-  /^(?:\[[ xX]\][ \t]+)?[*_`]*(?:\[(?![ xX]\][ \t])(?![^\]]*\][(\[])|(?:\S+ )?(?:MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN)[*_`]*:)/;
+  /^(?:\[[ xX]\][ \t]+)?[*_`]*(?:\[(?![ xX]\](?:[ \t]|$))(?![^\]]*\][(\[])|(?:\S+ )?(?:MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN)[*_`]*:)/;
 const LABEL =
   /\[[^\][]*\][*_`]*(?:\s+[*_`]*)?(?:MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN)[*_`]*:/;
 const LEADING_LABEL = new RegExp(`^(?:\\[[ xX]\\][ \\t]+)?[*_\`]*${LABEL.source}`);

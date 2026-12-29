@@ -1,14 +1,18 @@
 // The conforming-validator test (core/CONFORMANCE.md section 3.3).
 
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadBaselines } from '../src/baselines.ts';
+import { isMapping } from '../src/checks/data.ts';
+import { checkSupersession } from '../src/checks/document.ts';
 import { failedChecks } from '../src/checks/result.ts';
+import { parseDocument } from '../src/grammar.ts';
 import { resolveRoots } from '../src/location.ts';
 import { loadManifest } from '../src/manifest.ts';
 import type { DocumentResult, Kind } from '../src/types.ts';
 import { validateFile } from '../src/validate.ts';
+import { readYaml } from '../src/yaml.ts';
 import { expectations, fixturesDir, type Expectation } from './expectations.ts';
 import { toolError } from './tree.ts';
 
@@ -43,8 +47,8 @@ const outcome = ({ schema_valid, checks }: DocumentResult) => ({
   failed_checks: failedChecks(checks),
 });
 
-it('has 123 fixtures', () => {
-  expect(expectations).toHaveLength(123);
+it('has 134 fixtures', () => {
+  expect(expectations).toHaveLength(134);
 });
 
 describe.each(expectations)('$path', (entry) => {
@@ -84,6 +88,16 @@ const adrs = readdirSync(adrDir).filter((name) => /^(?!0000)\d{4}-.*\.md$/.test(
 
 it('has the 25 decision records of this repository', () => {
   expect(adrs).toHaveLength(25);
+});
+
+it('finds the supersessions among them settled on both sides (CHK-064)', () => {
+  const records = adrs.map((name) => {
+    const { frontMatter } = parseDocument(readFileSync(join(adrDir, name)));
+    const { data } = readYaml(frontMatter?.text ?? '');
+    if (!isMapping(data)) throw new Error(`${name} has no record`);
+    return { value: data, line: 2 };
+  });
+  expect(checkSupersession(records)).toEqual([]);
 });
 
 it.each(adrs)('finds no violation in %s', (name) => {

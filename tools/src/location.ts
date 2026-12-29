@@ -1,7 +1,7 @@
 // Where a file sits among the roots a run reads (core/KNOWLEDGE-RESOLUTION.md section 3).
 
-import { lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { lstatSync, readdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, parse, relative, sep } from 'node:path';
 import { ToolError } from './errors.ts';
 
 export interface Roots {
@@ -56,12 +56,51 @@ export function inside(root: string, path: string): string[] | null {
   return parts[0] === '..' || isAbsolute(rest) ? null : parts;
 }
 
-// A repository must not be able to supply the user root or a profile (PS-KNR-014).
-function keepOutside(repo: string | null, real: string, path: string): void {
-  if (repo !== null && inside(repo, real)) {
+/** Where each symbolic link stands that resolving an existing path follows. */
+function linksFollowed(path: string): string[] {
+  const links: string[] = [];
+  const split = (part: string): string[] => part.split(sep === '/' ? '/' : /[\\/]/);
+  // Not `resolve`: it would drop a "link/.." without following the link.
+  const start = isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
+  let at = parse(start).root;
+  const pending = split(start.slice(at.length));
+  for (let part = pending.shift(); part !== undefined; part = pending.shift()) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') {
+      at = dirname(at);
+      continue;
+    }
+    const next = join(at, part);
+    if (!lstatSync(next).isSymbolicLink()) {
+      at = next;
+      continue;
+    }
+    // With the letter case on disk, as the repository root has it.
+    links.push(join(realpathSync.native(at), part));
+    const target = readlinkSync(next);
+    const { root } = parse(target);
+    if (isAbsolute(target)) at = root;
+    pending.unshift(...split(target.slice(root.length)));
+  }
+  return links;
+}
+
+/**
+ * A repository must not be able to supply the user root, a profile or a baseline (PS-KNR-014):
+ * neither the place that `path` leads to nor a link on the way there may be inside it.
+ */
+export function keepOutside(
+  repo: string | null,
+  real: string,
+  path: string,
+  name = `"${path}"`,
+): void {
+  if (repo === null) return;
+  const found = [real, ...linksFollowed(path)].find((place) => inside(repo, place));
+  if (found !== undefined) {
     throw new ToolError(
       'context-in-repository',
-      `"${path}" resolves to "${real}", inside the repository "${repo}"`,
+      `${name} leads to "${found}", inside the repository "${repo}"`,
     );
   }
 }

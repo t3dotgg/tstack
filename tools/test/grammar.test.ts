@@ -280,6 +280,9 @@ describe('rule lines', () => {
     '- [link][ref]',
     '- [ ] todo',
     '- [x] done',
+    '- [ ]',
+    '- [X]  ',
+    '- [ ]\n- Prefer x.',
     '- Tests MUST be fast.',
     'MUST: a paragraph is explanatory.',
   ])('reads %j as guidance', (body) => {
@@ -293,6 +296,8 @@ describe('rule lines', () => {
     '- **[REV-002]** MUST: x',
     '- [REV-1] MUST: x',
     '- [ ] [REV-002] MUST: x',
+    '- [ ]\n  [REV-002] MUST: x',
+    '- [ ]\n  MUST: x',
     '- Tests\n  MUST: x',
     '- Prefer x.\n  - MUST: y',
   ])('rejects the label of %j', (body) => {
@@ -305,6 +310,7 @@ describe('rule lines', () => {
   it.each([
     ['on the line below its marker', '- [REV-001] MUST: a\n-\n  [REV-002] MUST: b'],
     ['below a marker with trailing spaces', '- [REV-001] MUST: a\n*  \n\n  [REV-002] MUST: b'],
+    ['nested in an empty checkbox', '- [REV-001] MUST: a\n- [ ]\n  - [REV-002] MUST: b'],
     ['after two markers', '- [REV-001] MUST: a\n- - [REV-002] MUST: b'],
     ['after two indented markers', '- [REV-001] MUST: a\n  1. * [REV-002] MUST: b'],
     ['after two markers on two lines', '- [REV-001] MUST: a\n\n1.\n   - [REV-002] MUST: b'],

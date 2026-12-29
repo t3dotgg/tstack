@@ -54,6 +54,16 @@ function checkRepoReferences(manifest: Mapping): Violation[] {
     );
 }
 
+/** The schema refuses only entries that are identical. */
+function checkKeys(manifest: Mapping): Violation[] {
+  const keys = (name: string, key: string) =>
+    entries(manifest[name], `/${name}`).flatMap((entry) => field(entry, key));
+  return [
+    ...duplicates('duplicate-entry', keys('contracts', 'contract')),
+    ...duplicates('duplicate-entry', keys('tools', 'id')),
+  ];
+}
+
 function checkPrimary(manifest: Mapping): Violation[] {
   const primaries = entries(manifest['contracts'], '/contracts').filter(
     (c) => c.value['role'] === 'primary',
@@ -179,7 +189,7 @@ export function checkManifest(
     incompatible ? notApplicable(check) : result(check, violations(), notChecked);
 
   return [
-    syntaxCheck('CHK-002', yaml, schema, incompatible),
+    syntaxCheck('CHK-002', yaml, schema, incompatible, checkKeys(manifest)),
     coreVersionCheck('CHK-004', version, ['carried-core-block']),
     run('CHK-005', () => checkPaths(manifest), ['path-exists', 'steps-anchor']),
     run('CHK-006', () => checkPrimary(manifest)),

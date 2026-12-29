@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { checkDocument, readDocument } from '../src/checks/document.ts';
@@ -174,6 +174,64 @@ describe('resolveRoots', () => {
       expect(error.code).toBe('context-in-repository');
       expect(error.message).toContain(`profiles/${level}/acme`);
     }
+  });
+});
+
+describe('a link inside the repository', () => {
+  // The repository decides where it leads, even when that is outside.
+  const chain = () => {
+    const policy = tree({ 'REVIEW.md': baseline('acme') });
+    const repo = tree();
+    link(policy, repo, 'shared/policy');
+    return { policy, repo };
+  };
+
+  it.each(['organization', 'team'])('cannot stand between a %s profile and its place', (level) => {
+    const { repo } = chain();
+    const user = tree();
+    link(join(repo, 'shared/policy'), user, `profiles/${level}/acme`);
+    const error = toolError(() => resolveRoots({ repoRoot: repo, userRoot: user }));
+    expect(error.code).toBe('context-in-repository');
+    expect(error.message).toContain('shared/policy');
+  });
+
+  // Leaving the target again by ".." is still following the link.
+  it.each(['', '/.', '/home/..'])('cannot give the user root, followed by "%s"', (rest) => {
+    const { policy, repo } = chain();
+    mkdirSync(join(policy, 'home'));
+    const roots = { repoRoot: repo, userRoot: `${repo}/shared/policy${rest}` };
+    expect(toolError(() => resolveRoots(roots)).code).toBe('context-in-repository');
+  });
+
+  it('is found through a relative link and a link above it', () => {
+    const { repo } = chain();
+    const outer = tree();
+    link(join(repo, 'shared'), outer, 'shared');
+    link('../shared/policy', outer, 'home/root');
+    const roots = { repoRoot: repo, userRoot: join(outer, 'home/root') };
+    expect(toolError(() => resolveRoots(roots)).code).toBe('context-in-repository');
+  });
+
+  it('is found in another letter case', (context) => {
+    const { repo } = chain();
+    const typed = join(repo, 'SHARED/policy');
+    context.skip(!existsSync(typed), 'a case-sensitive file system');
+    const user = tree();
+    link(typed, user, 'profiles/team/acme');
+    const error = toolError(() => resolveRoots({ repoRoot: repo, userRoot: user }));
+    expect(error.code).toBe('context-in-repository');
+  });
+
+  it('does no harm where the user root does not pass through it', () => {
+    const { policy, repo } = chain();
+    const outer = tree();
+    link(policy, outer, 'one');
+    link('one', outer, 'two');
+    const user = tree();
+    link(join(outer, 'two'), user, 'profiles/team/acme');
+    expect(resolveRoots({ repoRoot: repo, userRoot: user }).profiles).toEqual([
+      { scope: 'team', id: 'acme', path: realpathSync.native(policy) },
+    ]);
   });
 });
 

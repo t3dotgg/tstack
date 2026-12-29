@@ -10,6 +10,10 @@ import type { CheckResult, Violation } from '../types.ts';
 import { readYaml } from '../yaml.ts';
 import {
   coreVersionCheck,
+  duplicates,
+  entries,
+  field,
+  impossibleDates,
   isIncompatible,
   isMapping,
   list,
@@ -63,7 +67,19 @@ export function readRecord({ text, line }: RecordBlock): {
   const schema = unreadable
     ? []
     : validateSchema('decision-record', data).map((v) => ({ ...v, line }));
-  return { record, violations: relabel([...violations, ...schema], 'record-schema') };
+  // The document carries the tag (DECISION-RECORDS section 1).
+  const tag =
+    record && Object.hasOwn(record.value, 'patstack')
+      ? [violation('embedded-tag', '/patstack', 'an embedded record has no schema tag', line)]
+      : [];
+  return {
+    record,
+    violations: [
+      ...relabel([...violations, ...schema], 'record-schema'),
+      ...tag,
+      ...impossibleDates(data, line),
+    ],
+  };
 }
 
 function checkHeadings({ kind, parsed, data }: DocumentInput): Violation[] {
@@ -73,15 +89,14 @@ function checkHeadings({ kind, parsed, data }: DocumentInput): Violation[] {
     .map((name) => violation('heading', null, `no "## ${name}" heading`));
 
   const approved = kind === 'contract' && isMapping(data) && data['status'] === 'approved';
-  const { body } = parsed;
-  if (!approved || !body) return missing;
-  const placeholders = body.text
-    .split('\n')
-    .flatMap((content, index) =>
-      content.includes('{{')
-        ? [violation('placeholder', null, 'placeholder in an approved contract', body.line + index)]
+  if (!approved) return missing;
+  const placeholders = [parsed.frontMatter, parsed.body].flatMap((part) =>
+    (part?.text.split('\n') ?? []).flatMap((content, index) =>
+      part && content.includes('{{')
+        ? [violation('placeholder', null, 'placeholder in an approved contract', part.line + index)]
         : [],
-    );
+    ),
+  );
   return [...missing, ...placeholders];
 }
 
@@ -150,7 +165,12 @@ function checkRecordTopics(
 const names = (value: unknown, id: unknown): boolean =>
   Array.isArray(value) ? value.includes(id) : value === id;
 
-function checkSupersession(records: EmbeddedRecord[]): Violation[] {
+// A proposed record's supersession is pending, and a rejected one's never happened.
+const TOOK_EFFECT: readonly unknown[] = ['approved', 'superseded', 'revoked'];
+const WITHOUT_EFFECT: readonly unknown[] = ['proposed', 'rejected'];
+
+/** CHK-028, for records that share one id space. */
+export function checkSupersession(records: EmbeddedRecord[]): Violation[] {
   const byId = new Map(records.map(({ value }) => [value['id'], value]));
   return records.flatMap(({ value, line }) => {
     const { id, status, supersedes, superseded_by: successor } = value;
@@ -159,8 +179,7 @@ function checkSupersession(records: EmbeddedRecord[]): Violation[] {
         target,
         pointer: '/supersedes',
         back: 'superseded_by',
-        // A proposed record's supersession is pending.
-        settled: typeof status === 'string' && status !== 'proposed',
+        settled: TOOK_EFFECT.includes(status),
       })),
       { target: successor, pointer: '/superseded_by', back: 'supersedes', settled: true },
     ];
@@ -170,9 +189,18 @@ function checkSupersession(records: EmbeddedRecord[]): Violation[] {
       if (!other) {
         return [violation('unresolved', pointer, `no record "${target}" in the document`, line)];
       }
-      return settled && typeof id === 'string' && !names(other[back], id)
-        ? [violation('not-reciprocal', pointer, `"${target}" does not name "${id}" back`, line)]
-        : [];
+      const found: Violation[] = [];
+      if (settled && typeof id === 'string' && !names(other[back], id)) {
+        found.push(
+          violation('not-reciprocal', pointer, `"${target}" does not name "${id}" back`, line),
+        );
+      }
+      if (pointer === '/superseded_by' && WITHOUT_EFFECT.includes(other['status'])) {
+        found.push(
+          violation('not-in-effect', pointer, `"${target}" is ${String(other['status'])}`, line),
+        );
+      }
+      return found;
     });
   });
 }
@@ -285,7 +313,13 @@ export function checkDocument(input: DocumentInput): CheckResult[] {
   return [
     coreVersionCheck('CHK-013', version),
     run('CHK-019', true, () => parsed.grammarViolations),
-    syntaxCheck('CHK-020', yaml, [...schema, ...missing], incompatible),
+    syntaxCheck('CHK-020', yaml, [...schema, ...missing], incompatible, [
+      ...impossibleDates(data),
+      ...duplicates(
+        'duplicate-entry',
+        entries(data['baselines'], '/baselines').flatMap((entry) => field(entry, 'source')),
+      ),
+    ]),
     run(
       'CHK-021',
       hasFrontMatter,

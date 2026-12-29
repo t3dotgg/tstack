@@ -151,7 +151,7 @@ Deliberately absent. The manifest is a closed object, so each of these is a sche
 
 Rules that JSON Schema cannot express are static checks ([CONFORMANCE](CONFORMANCE.md) section 2): `steps` anchors resolve and paths contain no `..` segment (CHK-005); the template validates (CHK-007); each reference standard validates (CHK-008); verification references resolve (CHK-009); topic declarations hold (CHK-014); no `repo:` reference beyond declared information contracts (CHK-016).
 
-**PS-PKG-002** [static] The skill manifest MUST validate against `schemas/skill-manifest.schema.json`.
+**PS-PKG-002** [static] The skill manifest MUST validate against `schemas/skill-manifest.schema.json`; its `contracts[]` MUST be unique by `contract` and its `tools[]` by `id`.
 
 **PS-PKG-004** [static] Every path in the skill manifest MUST be relative, MUST stay inside the package and MUST resolve to an existing file; every `steps` anchor MUST resolve to a heading of the named file by the heading slug rule of [INFORMATION-CONTRACTS](INFORMATION-CONTRACTS.md) section 2.
 
@@ -335,7 +335,7 @@ The ten skills forked from upstream tstack are quarantined, untouched, under `re
 | ID | Tag | Summary | Verified by |
 |---|---|---|---|
 | PS-PKG-001 | static | A package holds `SKILL.md` and `patstack.yaml` at its root. | CHK-001 |
-| PS-PKG-002 | static | The manifest validates against its schema. | CHK-002 |
+| PS-PKG-002 | static | The manifest validates against its schema; `contracts[]` unique by `contract`, `tools[]` by `id`. | CHK-002 |
 | PS-PKG-003 | static | Manifest `id` equals the directory name and the `SKILL.md` `name`. | CHK-003 |
 | PS-PKG-004 | static | Manifest paths are relative, inside the package, resolving; `steps` anchors resolve. | CHK-005 |
 | PS-PKG-005 | static | At most one primary contract, with a valid `proposed` template of its type. | CHK-006, CHK-007 |

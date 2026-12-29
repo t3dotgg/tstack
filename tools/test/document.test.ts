@@ -127,6 +127,51 @@ describe('checkDocument', () => {
     expect(assertions(run('contract', source), 'CHK-028')).toEqual(expected);
   });
 
+  it.each<[string, string, string[]]>([
+    ['proposed', '', []],
+    ['rejected', '', []],
+    ['approved', '', ['not-reciprocal']],
+    ['revoked', '', ['not-reciprocal']],
+    ['superseded', '\nsuperseded_by: REV-001', ['not-reciprocal', 'not-reciprocal']],
+  ])(
+    'needs the supersedes of a %s record answered only once it took effect',
+    (status, more, expected) => {
+      const second = block(`id: REV-002\nstatus: ${status}\nsupersedes: [REV-001]${more}`);
+      const checks = run('contract', contract('', record('REV-001') + second));
+      expect(assertions(checks, 'CHK-028')).toEqual(expected);
+    },
+  );
+
+  it.each<[string, string[]]>([
+    ['proposed', ['not-in-effect']],
+    ['rejected', ['not-in-effect']],
+    ['approved', []],
+    ['revoked', []],
+  ])('judges a superseded_by that names a %s record', (status, expected) => {
+    const first = block('id: REV-001\nstatus: superseded\nsuperseded_by: REV-002');
+    const second = block(`id: REV-002\nstatus: ${status}\nsupersedes: [REV-001]`);
+    const checks = run('contract', contract('', first + second));
+    expect(assertions(checks, 'CHK-028')).toEqual(expected);
+  });
+
+  it('rejects dates that no calendar has, and leaves other forms to the schema', () => {
+    const decisions = ['2027-02-29', '2028-02-29', '2027-04-31', 'soon'].map((date, index) =>
+      record(`REV-00${String(index + 1)}`, [`expires: "${date}"`]),
+    );
+    const found = byId(run('contract', contract('', decisions.join(''))), 'CHK-025').violations;
+    expect(found.filter((v) => v.assertion === 'calendar-date')).toMatchObject([
+      { pointer: '/expires', message: expect.stringContaining('2027-02-29') as string },
+      { pointer: '/expires', message: expect.stringContaining('2027-04-31') as string },
+    ]);
+  });
+
+  it('forbids placeholders in the front matter of an approved contract', () => {
+    const source = approved.replace('Jane Doe', '"{{maintainer}}"') + body();
+    expect(byId(run('contract', source), 'CHK-022').violations).toMatchObject([
+      { assertion: 'placeholder', line: 5 },
+    ]);
+  });
+
   it('forbids placeholders in an approved contract only, fenced or not', () => {
     const rules = '```\n{{name}}\n```\n';
     const checks = run('contract', approved + body(rules));

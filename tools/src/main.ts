@@ -2,6 +2,7 @@
 
 import { parseArgs } from 'node:util';
 import { loadBaselines, type Baselines } from './baselines.ts';
+import { isCalendarDate } from './checks/data.ts';
 import { ToolError } from './errors.ts';
 import { resolveRoots, type Roots } from './location.ts';
 import { loadManifest } from './manifest.ts';
@@ -34,16 +35,6 @@ interface Arguments {
 }
 
 const usage = (message: string): ToolError => new ToolError('usage', `${message}; ${USAGE}`);
-
-// Arithmetic on a date that was given: the clock is never read.
-function isCalendarDate(value: string): boolean {
-  const date = new Date(`${value}T00:00:00Z`);
-  return (
-    /^\d{4}-\d{2}-\d{2}$/.test(value) &&
-    !Number.isNaN(date.getTime()) &&
-    date.toISOString().startsWith(value)
-  );
-}
 
 function parse(argv: string[]) {
   let parsed;

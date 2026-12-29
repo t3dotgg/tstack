@@ -156,8 +156,9 @@ A repository is the content under review. If it could supply the user root, a pr
 2. A path lies outside the repository root when it is neither the resolved repository root nor a descendant of it.
 3. The user root and the run report path are checked in step 1. For `PATSTACK_RUN_REPORT`, the resolved directory plus the file name is checked.
 4. Each profile directory is checked when step 4 lists it, so a symbolic link inside the user root that points into the repository is caught.
+5. Every symbolic link followed while resolving one of these paths also lies outside the repository root. A link lies where its own directory resolves to, whatever it points at. Otherwise a chain from the user root through a link inside the repository to a directory outside it would pass, although the repository chooses where it ends.
 
-**PS-KNR-014** [trace] The user root, every profile directory and the run report path, after symlink resolution, MUST lie outside the repository root; otherwise `discover` is `blocked` with an `authority` finding coded `context-in-repository`. (proposed: ADR-0009, ADR-0019, ADR-0023)
+**PS-KNR-014** [trace] The user root, every profile directory and the run report path, after symlink resolution, and every symbolic link followed in resolving them, MUST lie outside the repository root; otherwise `discover` is `blocked` with an `authority` finding coded `context-in-repository`. (proposed: ADR-0009, ADR-0019, ADR-0023)
 
 The finding's severity is fixed by [AUTHORITY section 15](AUTHORITY.md#15-authority-and-conflict-findings).
 
@@ -234,13 +235,13 @@ Validation runs the steps below in order and stops at the first failure. The cod
 | 2 | The front matter, or the manifest, is one mapping in the Pat Stack YAML subset (PS-GEN-008): no anchors, aliases, tags, merge keys, multi-document streams or duplicate keys. | `yaml-invalid` |
 | 3 | The schema tag is present, matches a `schema-tag-*` pattern, and names the kind the location expects (section 5). | `schema-invalid` |
 | 4 | The tag's core version is compatible with the core in force (PS-PKG-008). | `version-incompatible` |
-| 5 | The front matter or manifest validates against the schema of its kind; the filename equals the upper-cased `contract` plus `.md`, and a baseline's `profile` equals its profile directory name, or the skill id for a reference standard (PS-CNT-002, PS-CNT-008). | `schema-invalid` |
+| 5 | The front matter or manifest validates against the schema of its kind; the filename equals the upper-cased `contract` plus `.md`, and a baseline's `profile` equals its profile directory name, or the skill id for a reference standard (PS-CNT-002, PS-CNT-008); every date is a calendar date (PS-GEN-010); `baselines[]` is unique by `source`, and a manifest's `contracts[]` by `contract` and `tools[]` by `id` (PS-CNT-001, PS-PKG-002). | `schema-invalid` |
 | 6 | The body follows the extraction grammar: headings, `patstack-decision` fences, and no malformed rule label (PS-CNT-004, PS-CNT-013). | `syntax-invalid` |
-| 7 | Each `patstack-decision` block is one YAML-subset mapping, then validates as a decision record (PS-CNT-006, PS-DEC-001). | `yaml-invalid`, then `schema-invalid` |
+| 7 | Each `patstack-decision` block is one YAML-subset mapping, then validates as a decision record without a schema tag, whose dates are calendar dates (PS-CNT-006, PS-DEC-001, PS-GEN-010). | `yaml-invalid`, then `schema-invalid` |
 | 8a | Item ids are unique within the document across rules and records (PS-CNT-005). | `duplicate-id` |
 | 8b | At most one record per topic is `approved` and unexpired at the evaluation date (PS-DEC-005). | `duplicate-topic` |
-| 8c | Every `supersedes` and `superseded_by` resolves within the document and the pair is reciprocal, except that the `supersedes` of a `proposed` record is pending and needs no `superseded_by` (PS-DEC-004). | `unresolved-reference` |
-| 8d | The remaining structural rules of the format: required headings and no `{{` placeholder in an approved contract (PS-CNT-003, PS-CNT-011); every record topic's prefix equals the document's `contract` (PS-DEC-005); `recommended`, `selected` and `value` agree with `options` (PS-DEC-010, PS-DEC-011); every baseline record states `force` (PS-CNT-014). | `schema-invalid` |
+| 8c | Every `supersedes` and `superseded_by` resolves within the document and the pair is reciprocal, except that the `supersedes` of a `proposed` or `rejected` record needs no `superseded_by`; no `superseded_by` names a `proposed` or `rejected` record (PS-DEC-004). | `unresolved-reference` |
+| 8d | The remaining structural rules of the format: required headings and no `{{` placeholder in the front matter or body of an approved contract (PS-CNT-003, PS-CNT-011); every record topic's prefix equals the document's `contract` (PS-DEC-005); `recommended`, `selected` and `value` agree with `options` (PS-DEC-010, PS-DEC-011); every baseline record states `force` (PS-CNT-014). | `schema-invalid` |
 
 The version check (step 4) precedes schema validation (step 5) so that a document written for a newer core is reported as incompatible, not as malformed.
 
@@ -257,7 +258,7 @@ This table is owned here. Every `invalid-source` finding has severity `warning` 
 | `syntax-invalid` | The document violates the extraction grammar: encoding, front matter delimiters, fences or rule labels (steps 1 and 6). | `warning` |
 | `duplicate-id` | Two items in the document share an item id (step 8a). | `warning` |
 | `duplicate-topic` | More than one record for a topic is `approved` and unexpired (step 8b). | `warning` |
-| `unresolved-reference` | A supersession reference does not resolve within the document, or a settled supersession is not reciprocal (step 8c). | `warning` |
+| `unresolved-reference` | A supersession reference does not resolve within the document, a settled supersession is not reciprocal, or a `superseded_by` names a record that never took effect (step 8c). | `warning` |
 | `version-incompatible` | The document's core version is incompatible with the core in force (step 4); a primary contract goes to bootstrap repair, any other document is excluded (PS-KNR-019), and an organization baseline also blocks the run (PS-KNR-053). | `warning` |
 
 ### 7.3 Exclusion
@@ -458,7 +459,7 @@ Resolution is a function, not a conversation with the model. Its inputs are the 
 | PS-KNR-011 | trace | Determining the trusted revision (`HEAD` without a remote); reading both versions; listing differences by item id, capped at 20 lines. | SCN-013 |
 | PS-KNR-012 | trace | Installed profile baselines replace the reference standard. | SCN-003 |
 | PS-KNR-013 | trace | The run context is exactly the table, with defaults, validation and failure behaviour. | SCN-026 |
-| PS-KNR-014 | trace | User root, profiles and run report path lie outside the repository. | SCN-026 |
+| PS-KNR-014 | trace | User root, profiles and run report path, and every link followed to reach them, lie outside the repository. | SCN-026 |
 | PS-KNR-015 | trace | Documents written by `persist` become sources and apply for the rest of the run. | CHK-050 |
 | PS-KNR-016 | trace | Undeclared-type organization baselines: only `must` items, constraining `execute`. | SCN-033 |
 | PS-KNR-017 | trace | A missing consumed contract yields `knowledge-gap/contract-missing`. | SCN-032 |

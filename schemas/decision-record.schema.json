@@ -14,7 +14,7 @@
   },
   "properties": {
     "patstack": {
-      "$comment": "Present on standalone records; enforced for ADRs by CHK-064. PS-GEN-007, PS-GEN-012.",
+      "$comment": "Present on standalone records only; enforced by CHK-025. PS-GEN-007, PS-GEN-012.",
       "$ref": "urn:patstack:schema:common:0.1#/$defs/schema-tag-decision-record"
     },
     "id": {
@@ -140,7 +140,7 @@
       "$ref": "urn:patstack:schema:common:0.1#/$defs/date"
     },
     "supersedes": {
-      "$comment": "Records this one replaces, in the same document; reciprocity is CHK-028. PS-DEC-004.",
+      "$comment": "Records this one replaces, in the same document; reciprocity is CHK-028, or CHK-064 among ADRs. PS-DEC-004.",
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,

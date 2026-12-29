@@ -7,9 +7,9 @@ import {
   duplicates,
   entries,
   field,
+  impossibleDates,
   isIncompatible,
   isMapping,
-  relabel,
   syntaxCheck,
   taggedVersion,
   violation,
@@ -76,7 +76,7 @@ export function checkStandaloneRecord(
       : [];
   return [
     coreVersion,
-    result('CHK-025', [...relabel([...yaml, ...schema], 'schema'), ...untagged]),
+    syntaxCheck('CHK-025', yaml, schema, false, [...untagged, ...impossibleDates(data)]),
     result('CHK-027', checkOptions(data, null)),
   ];
 }

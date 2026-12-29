@@ -110,10 +110,10 @@ The first item is a rule; the second is guidance. Lines inside fenced blocks are
 2. **Where an item starts.** A list marker line starts a new item when it is not indented, when no item is open, or when its text attempts a label (rule 5) and the open item already has text. Any other list marker line is part of the open item: a plain nested list belongs to the item above it.
 3. **Where an item ends.** An open item takes in every following line until a new item, a heading, a line at column 0 that opens a fenced block, the end of the section, or, after one or more blank lines, a line that is not indented. A rule can therefore wrap over several lines.
 4. **Text.** The text of an item is its lines, without the list markers that start the first one, each trimmed, blank lines dropped, joined by single spaces. Wrapping a rule differently does not change it.
-5. **Attempted labels.** After an optional task-list checkbox and any leading `*`, `_` or backticks, an item attempts a label when its text starts with `[`, unless that bracket opens a Markdown link (`[text](` or `[text][`) or a checkbox (`[ ]`, `[x]`, `[X]`); or when it starts with a keyword in capitals followed by a colon, with or without one word before the keyword. As a regular expression:
+5. **Attempted labels.** After an optional task-list checkbox and any leading `*`, `_` or backticks, an item attempts a label when its text starts with `[`, unless that bracket opens a Markdown link (`[text](` or `[text][`) or a checkbox (`[ ]`, `[x]`, `[X]`), with or without text after it; or when it starts with a keyword in capitals followed by a colon, with or without one word before the keyword. As a regular expression:
 
    ```
-   ^(?:\[[ xX]\][ \t]+)?[*_`]*(?:\[(?![ xX]\][ \t])(?![^\]]*\][(\[])|(?:\S+ )?(?:MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN)[*_`]*:)
+   ^(?:\[[ xX]\][ \t]+)?[*_`]*(?:\[(?![ xX]\](?:[ \t]|$))(?![^\]]*\][(\[])|(?:\S+ )?(?:MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN)[*_`]*:)
    ```
 
 6. **Rule lines.** The whole text of an item that attempts a label matches this pattern; if it does not, that is a violation:
@@ -175,7 +175,7 @@ The front matter is a closed object. These fields in particular never appear, an
 | `exceptions`, `decisions` | Records live in `patstack-decision` blocks in the body (section 7), in one place and one format. |
 | `schema_version`, `baseline_version` | Replaced by the schema tag and by `baselines[]`. |
 
-**PS-CNT-001** [static] An information contract MUST be a UTF-8 Markdown file, without byte order mark, whose front matter validates against `schemas/contract.schema.json`.
+**PS-CNT-001** [static] An information contract MUST be a UTF-8 Markdown file, without byte order mark, whose front matter validates against `schemas/contract.schema.json` and names each `source` in at most one entry of `baselines[]`.
 
 **PS-CNT-007** [static] Information contract and baseline front matter MUST NOT carry authority, scope, trust or force fields.
 
@@ -323,7 +323,7 @@ Placement conventions:
 - A record's topic prefix equals the document's `contract`, and a document has at most one effective record per topic (PS-DEC-005).
 - An embedded record omits the schema tag `patstack`; the enclosing document carries it.
 
-**PS-CNT-006** [static] Decision records inside an information contract or baseline MUST be top-level fenced code blocks with info string exactly `patstack-decision`, one record per block. (proposed: ADR-0007)
+**PS-CNT-006** [static] Decision records inside an information contract or baseline MUST be top-level fenced code blocks with info string exactly `patstack-decision`, one record per block, and MUST NOT carry the schema tag `patstack`. (proposed: ADR-0007)
 
 ## 8. Contract status and approval fields
 
@@ -422,7 +422,7 @@ A template typically holds:
 - open decisions as `proposed` records, each with options and the option the skill recommends, for the topics every project of this type has to settle; records in a template carry `origin: bootstrapped`, the origin they have in every proposal built from it;
 - type-specific headings with explanatory text, guiding the person who reads the information contract.
 
-A placeholder is the text `{{`, a name or short instruction, and `}}`, standing in the body for content that bootstrap or the operator fills in: `{{project-name}}`, `{{List the module boundaries and their owners.}}`. Placeholders mark a document as unfinished, which is why they are confined to `proposed` documents. Because an `approved` information contract carries none (CHK-022), every placeholder is replaced or removed before a proposal is written with `status: approved`.
+A placeholder is the text `{{`, a name or short instruction, and `}}`, standing in the front matter or the body for content that bootstrap or the operator fills in: `{{project-name}}`, `{{List the module boundaries and their owners.}}`. Placeholders mark a document as unfinished, which is why they are confined to `proposed` documents. A placeholder in a front matter value is quoted, because YAML reads a bare `{{` as a mapping. Because an `approved` information contract carries none, in either part (CHK-022), every placeholder is replaced or removed before a proposal is written with `status: approved`.
 
 **PS-CNT-011** [static] A template MUST have `status: proposed` and no approval fields; `{{placeholder}}` text MUST appear only in `proposed` documents.
 
@@ -453,12 +453,12 @@ The severity mapping is skill procedure in `SKILL.md`; a project changes accepta
 
 | ID | Tag | Summary | Verified by |
 |---|---|---|---|
-| PS-CNT-001 | static | An information contract is UTF-8 Markdown without BOM with valid contract front matter. | CHK-019, CHK-020 |
+| PS-CNT-001 | static | An information contract is UTF-8 Markdown without BOM with valid contract front matter; one `baselines[]` entry per source. | CHK-019, CHK-020 |
 | PS-CNT-002 | static | Filename is the upper-cased contract type plus `.md`, directly at the scope root. | CHK-021 |
 | PS-CNT-003 | static | `## Applicability`, `## Rules` and `## Decisions` are present. | CHK-007, CHK-022 |
 | PS-CNT-004 | static | Every list item in `## Rules` is a well-formed rule line or guidance; rule labels exist nowhere else. | CHK-023 |
 | PS-CNT-005 | static | Item ids unique, allocated upward, never deleted after approval; withdrawal and supersession instead. | CHK-024, CHK-029 |
-| PS-CNT-006 | static | Records are top-level `patstack-decision` blocks, one per block. | CHK-025 |
+| PS-CNT-006 | static | Records are top-level `patstack-decision` blocks, one per block, without a schema tag. | CHK-025 |
 | PS-CNT-007 | static | No authority, scope, trust or force field in contract or baseline front matter. | CHK-020, SCN-012 |
 | PS-CNT-008 | static | Baseline front matter validates; `profile` matches its directory or skill id; own `version`. | CHK-020, CHK-032 |
 | PS-CNT-009 | static | A repository contract never copies an organization `must` item; it references the baseline. | CHK-030, SCN-003 |

@@ -141,7 +141,7 @@ The file has to be JSON. YAML that is not JSON is a violation, and so is a key g
 | `invalid-manifest`      | The file given to `--manifest` fails the checks of a manifest.                              |
 | `manifest-mismatch`     | A run report is of another skill, or another version of it, than the manifest.              |
 | `invalid-baseline`      | An installed organization baseline is broken or misplaced, or a profile link leads nowhere. |
-| `context-in-repository` | The user root or an installed profile leads into the repository.                            |
+| `context-in-repository` | The user root, a profile or a baseline leads into the repository, or through a link in it.  |
 | `internal`              | A fault in the tool.                                                                        |
 
 A file that cannot be taken is never skipped: every such file is named, and no results are printed.
@@ -183,12 +183,7 @@ One case is accepted without proof: an interactive run may say it was `cancelled
 
 Some rules of the core have no check yet, so a file that breaks one of them passes in silence:
 
-- a date that no calendar has, such as `2027-02-30`;
-- two entries of `baselines[]` with the same `source`, of a manifest's `contracts[]` with the same `contract`, or of its `tools[]` with the same `id` (the schema refuses only entries that are identical);
-- a `patstack:` tag inside a record embedded in a contract or baseline;
-- a `superseded_by` that names a record which is only proposed;
-- a `{{placeholder}}` in front matter;
-- the `supersedes`, `superseded_by` and `derived_from` of a decision record in a file of its own;
+- the `supersedes`, `superseded_by` and `derived_from` of a decision record in a file of its own, which holds no other record to compare with (the tests of this repository do compare its ADRs with each other);
 - in a run report: an answer that is not one of the options, two questions or two findings with the same `id`, an entry for a check that the manifest does not declare, a missing entry for a check that is not required, and a stage that ran after the operator ended the run;
 - also in a run report: an answer kept at one scope but written at another, a deferred write that the final `persist` did not ask about, another write after the proposed contract was refused, a repository command that the operator repeated as an answer for this task and that ran without an approval, an `assumed` answer in an interactive run, an `assumed` answer to a conflict, and an item from a working tree whose content the operator did not accept.
 

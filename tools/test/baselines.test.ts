@@ -157,6 +157,15 @@ describe('loadBaselines and links', () => {
     expect(loadBaselines(roots, DATE)).toBeNull();
   });
 
+  it('rejects a baseline file whose link passes through the repository', () => {
+    const elsewhere = tree({ 'policy.md': baseline('acme') });
+    const repo = tree();
+    link(join(elsewhere, 'policy.md'), repo, 'policy.md');
+    const user = tree();
+    link(join(repo, 'policy.md'), user, PATH);
+    expect(toolError(() => loadFrom(user, repo)).code).toBe('context-in-repository');
+  });
+
   it('rejects a baseline file linked into the repository', () => {
     const repo = tree({ 'policy.md': baseline('acme') });
     const user = tree();

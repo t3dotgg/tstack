@@ -272,7 +272,7 @@
     },
     "date": {
       "description": "UTC calendar date YYYY-MM-DD with zero-padded month and day.",
-      "$comment": "Owner: core/README.md (PS-GEN-010). Calendar validity (for example 2026-02-30) is checked by tools, not by this pattern.",
+      "$comment": "Owner: core/README.md (PS-GEN-010). Calendar validity (for example 2026-02-30) is a static check (CHK-020, CHK-025, CHK-053), not part of this pattern.",
       "type": "string",
       "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$"
     },

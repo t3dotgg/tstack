@@ -61,6 +61,26 @@ export function duplicates(
   });
 }
 
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+// Arithmetic on a date that was given: the clock is never read.
+export function isCalendarDate(value: string): boolean {
+  const date = new Date(`${value}T00:00:00Z`);
+  return DATE.test(value) && !Number.isNaN(date.getTime()) && date.toISOString().startsWith(value);
+}
+
+/** A violation for each date of a document or record that no calendar has (PS-GEN-010). */
+export function impossibleDates(data: unknown, line: number | null = null): Violation[] {
+  if (!isMapping(data)) return [];
+  // The fields that the schemas type as a date. One in another form is the schema's problem.
+  return ['approved_on', 'expires', 'evaluation_date']
+    .flatMap((key) => text(data[key], `/${key}`))
+    .filter(({ value }) => DATE.test(value) && !isCalendarDate(value))
+    .map(({ value, pointer }) =>
+      violation('calendar-date', pointer, `"${value}" is not a calendar date`, line),
+    );
+}
+
 /** The contract type a topic or family belongs to: what precedes its first dot. */
 export const prefixOf = (topic: string): string => topic.replace(/\..*$/s, '');
 
@@ -99,7 +119,9 @@ export function syntaxCheck(
   yaml: Violation[],
   schema: Violation[],
   incompatible: boolean,
+  further: Violation[] = [], // of the rules that no schema can express
 ): CheckResult {
   if (incompatible && !yaml.length) return notApplicable(check);
-  return result(check, relabel([...yaml, ...(incompatible ? [] : schema)], 'schema'));
+  if (incompatible) return result(check, relabel(yaml, 'schema'));
+  return result(check, [...relabel([...yaml, ...schema], 'schema'), ...further]);
 }

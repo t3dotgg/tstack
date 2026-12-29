@@ -5,7 +5,7 @@ import { join, parse } from 'node:path';
 import { checkDocument, isEffective, readDocument, readRecord } from './checks/document.ts';
 import { ToolError } from './errors.ts';
 import { isMarkdown } from './grammar.ts';
-import { inside, location, type ResolvedRoots } from './location.ts';
+import { keepOutside, location, type ResolvedRoots } from './location.ts';
 import { RESERVED_CONTRACT_TYPES } from './schemas.ts';
 
 export interface Baselines {
@@ -60,9 +60,7 @@ export function loadBaselines(
         continue;
       }
       // A repository must not supply the rules it is checked against (PS-KNR-014).
-      if (repo !== null && inside(repo, real)) {
-        throw new ToolError('context-in-repository', `${place.token} is inside the repository`);
-      }
+      keepOutside(repo, real, join(dir, name), place.token);
       let bytes: Uint8Array;
       try {
         if (statSync(real).isDirectory()) continue;

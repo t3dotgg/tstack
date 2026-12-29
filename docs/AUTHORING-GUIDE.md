@@ -253,7 +253,7 @@ Check everything else by hand. The assertions are owned by [CONFORMANCE section 
 | Check | What to look at | Step | Validator |
 |---|---|---|---|
 | CHK-001 | `SKILL.md` and `patstack.yaml` both sit at the package root. | 2, 4 | No |
-| CHK-002 | The manifest parses under the YAML subset and validates against `schemas/skill-manifest.schema.json`; `resolve` and `persist` are `core`. | 4, 5, 8, 9 | Yes |
+| CHK-002 | The manifest parses under the YAML subset and validates against `schemas/skill-manifest.schema.json`; `resolve` and `persist` are `core`; no contract type or tool id is declared twice. | 4, 5, 8, 9 | Yes |
 | CHK-003 | The directory name, the manifest `id` and the `SKILL.md` `name` are the same string. | 1, 2 | No |
 | CHK-004 | The version in the manifest's schema tag equals the version on the begin line of the carried block, and is compatible with the core you target (while the major version is 0, the minors have to be equal, PS-PKG-008). | 3, 4 | Part: not the carried block |
 | CHK-005 | Every path in the manifest is relative, has no `..`, stays in the package and exists; every `steps` anchor matches a heading slug. | 8, 9 | Part: not existence or anchors |

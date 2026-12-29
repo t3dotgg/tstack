@@ -52,7 +52,7 @@ A decision record is one YAML-subset mapping (PS-GEN-008). It appears in two for
 
 | Field | Type | Req | Allowed values | Meaning |
 |---|---|---|---|---|
-| `patstack` | string | O | `schema-tag-decision-record` | Present on standalone records only. |
+| `patstack` | string | C | `schema-tag-decision-record`; present if and only if the record is standalone (CHK-025) | The kind `decision-record` and the core version of the format (PS-GEN-007). |
 | `id` | string | R | `item-id` | The record's item id, unique within its document (PS-CNT-005). |
 | `kind` | string | R | `record-kind` | `choice`, `command` or `exception` (section 2). |
 | `status` | string | R | `record-status` | Where the record is in its lifecycle (section 3). |
@@ -80,6 +80,8 @@ A decision record is one YAML-subset mapping (PS-GEN-008). It appears in two for
 | `x-*` | any | O | | Extensions without governance effect (PS-GEN-009, PS-GEN-013). |
 
 `applies_to` patterns are repository-relative POSIX globs (PS-GEN-011) in which `*` matches within one path segment, `**` matches any number of segments and `?` matches one character; whether an action's paths match is a judgment with a mechanical floor (PS-KNR-018).
+
+The `supersedes`, `superseded_by` and `derived_from` of a standalone record other than an ADR are not checked beyond their form: its file holds no other record, and it is not a knowledge source.
 
 Rules that JSON Schema cannot express are static checks ([CONFORMANCE](CONFORMANCE.md) section 2): membership of `recommended` and `selected` in the option ids and agreement of `value` with `selected` (CHK-027), reciprocity of supersession (CHK-028), resolution of `derived_from` (CHK-030), validity of `waives` (CHK-031), and explicit `force` in baselines (CHK-034).
 
@@ -152,13 +154,13 @@ An `approved` record is a fact about the past: someone decided this, then. It ne
 2. The replaced record's `status` becomes `superseded` and its `superseded_by` names the new record.
 3. Both changes are one write, with write action `supersede-item`, approved as one change to the file (PS-INT-010).
 
-Supersession takes effect only through an `approved` record. A `proposed` record can already list `supersedes`, as a renewal drafted for an exception does: that is a pending supersession. The records it names keep their status, and carry no `superseded_by`, until the new record becomes `approved`; the write or human edit that approves it also makes step 2 happen. If the new record is `rejected` instead, the records it named are unchanged. Reciprocity is therefore required of settled supersession only: every `superseded_by` is matched by the named record's `supersedes`, and every `supersedes` of a record that is not `proposed` is matched by the named record's `superseded_by`.
+Supersession takes effect only through an `approved` record. A `proposed` record can already list `supersedes`, as a renewal drafted for an exception does: that is a pending supersession. The records it names keep their status, and carry no `superseded_by`, until the new record becomes `approved`; the write or human edit that approves it also makes step 2 happen. If the new record is `rejected` instead, it keeps its `supersedes` as history, the supersession never happens, and the records it named are unchanged. Reciprocity is therefore required of settled supersession only, that is, of a record that took effect (`approved`, `superseded` or `revoked`): every `superseded_by` names a record that took effect and whose `supersedes` names this one, and every `supersedes` of a record that took effect is matched by the named record's `superseded_by`. Every reference resolves within the document, whatever the status of the record that holds it.
 
 Supersession is within one document: `supersedes` and `superseded_by` hold item ids of the same file. A user preference displaced by a repository decision is not superseded; it is overridden for that run by precedence (PS-AUT-003) and stays in force everywhere else. A new record can supersede several records at once; each of them then names it in `superseded_by`.
 
 Because a superseded or revoked record is no longer effective (PS-KNR-005), a document keeps one effective record per topic while it accumulates the history of that topic. For this rule, whether a record is effective is evaluated at the evaluation date without regard to `applies_to`. So one document cannot answer a topic differently for different parts of a repository; core 0.1 does not support that. Two sources can: a repository record with `applies_to` and, for the other paths, a baseline, a preference or an answer (PS-KNR-006).
 
-**PS-DEC-004** [static] An `approved` record MUST NOT change except for `status` and `superseded_by`; a change of meaning MUST be a new record that `supersedes` it, and supersession references MUST be reciprocal, except the `supersedes` of a `proposed` record, which is pending until that record is `approved`.
+**PS-DEC-004** [static] An `approved` record MUST NOT change except for `status` and `superseded_by`; a change of meaning MUST be a new record that `supersedes` it, and supersession references MUST be reciprocal, except the `supersedes` of a `proposed` record, which is pending until that record is `approved`, and of a `rejected` record, which never takes effect; `superseded_by` MUST NOT name a `proposed` or `rejected` record.
 
 **PS-DEC-005** [static] A document MUST have at most one effective record per topic, and every topic's prefix MUST equal the document's `contract`. (proposed: ADR-0007)
 
@@ -290,7 +292,7 @@ Pat Stack records its own architecture decisions in the format it asks of every 
 | `question`, `options`, `recommended`, `rationale` | The question, 2 to 5 options, and the recommendation with its reasoning |
 | `selected`, `value`, `approved_by`, `approved_on` | Added when the ADR is `approved` |
 
-The rules an ADR satisfies are PS-GEN-012. Two adjustments follow from ADRs being separate files rather than records in one document: the ADRs under `docs/adr/` share one id space, and an ADR's `supersedes` and `superseded_by` name other ADRs of that directory. ADRs are never knowledge sources for a skill run: they do not sit at a scope root, and discovery never reads them (PS-KNR-001).
+The rules an ADR satisfies are PS-GEN-012. Two adjustments follow from ADRs being separate files rather than records in one document: the ADRs under `docs/adr/` share one id space, and an ADR's `supersedes` and `superseded_by` name other ADRs of that directory, where the rules of section 4 apply to them as to records of one document (CHK-064). ADRs are never knowledge sources for a skill run: they do not sit at a scope root, and discovery never reads them (PS-KNR-001).
 
 Only ADR-0001 to ADR-0006, ADR-0008 and ADR-0025 are `approved` in core 0.1. The first three are decisions the human stated, recorded with `origin: authored`, and ratified by merging the pull request that records them; ADR-0004, ADR-0005, ADR-0006, ADR-0008 and ADR-0025 are drafted questions the human answered, recorded with `origin: asked`. Every other ADR is `proposed` with `origin: drafted`.
 
@@ -301,7 +303,7 @@ Only ADR-0001 to ADR-0006, ADR-0008 and ADR-0025 are `approved` in core 0.1. The
 | PS-DEC-001 | static | A record validates against the decision-record schema. | CHK-025 |
 | PS-DEC-002 | static | Kind-specific fields present for `choice`, `command` and `exception`. | CHK-025, CHK-031 |
 | PS-DEC-003 | static | Status transitions follow the status graph. | CHK-029 |
-| PS-DEC-004 | static | Approved records change only `status` and `superseded_by`; settled supersession is reciprocal, a `proposed` record's `supersedes` is pending. | CHK-028, CHK-029 |
+| PS-DEC-004 | static | Approved records change only `status` and `superseded_by`; settled supersession is reciprocal and names records that took effect; a `proposed` record's `supersedes` is pending, a `rejected` one's is void. | CHK-028, CHK-029, CHK-064 |
 | PS-DEC-005 | static | At most one effective record per topic; topic prefix equals the document's `contract`. | CHK-026 |
 | PS-DEC-006 | static | Records are stored at their scope's location; exceptions in the waived item's contract type. | CHK-021, SCN-009 |
 | PS-DEC-007 | trace | Task-scope answers are written to no file but a run report. | CHK-046, SCN-008 |

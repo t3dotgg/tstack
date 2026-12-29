@@ -4,6 +4,7 @@
 import type { CheckResult, Violation } from '../types.ts';
 import {
   coreVersionCheck,
+  impossibleDates,
   isIncompatible,
   isMapping,
   syntaxCheck,
@@ -68,7 +69,7 @@ export function checkReport(
       hasDomainFindings(report) ? ['domain-severity'] : [],
     ),
     result('CHK-053', [
-      ...syntaxCheck('CHK-053', yaml, schema, incompatible).violations,
+      ...syntaxCheck('CHK-053', yaml, schema, incompatible, impossibleDates(report)).violations,
       // No other check would say so, and a report that nothing judged must not pass.
       ...coreVersionCheck('CHK-053', version).violations,
     ]),
