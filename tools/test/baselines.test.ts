@@ -275,6 +275,7 @@ describe('where CHK-030 applies', () => {
   const user = () => tree({ [PATH]: baseline('acme', `- [SEC-001] MUST: ${RULE}\n`) });
   const chk030 = (source: string, root: string, file: string) =>
     validateFile(join(root, file), {
+      manifest: null,
       evaluationDate: DATE,
       kind: 'contract',
       roots: resolveRoots({ repoRoot: null, userRoot: user() }),
@@ -312,6 +313,7 @@ describe('where CHK-030 applies', () => {
       const root = tree({ [path]: contract() });
       const roots = resolveRoots({ repoRoot: null, userRoot: root });
       const found = validateFile(join(root, path), {
+        manifest: null,
         evaluationDate: DATE,
         kind: null,
         roots,

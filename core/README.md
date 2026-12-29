@@ -286,7 +286,7 @@ Each row names a proposed ADR and the requirement areas in which at least one re
 | PS-GEN-008 | static | YAML input follows the YAML subset with YAML 1.2 core-schema results. | CHK-002, CHK-020 |
 | PS-GEN-009 | static | Data objects are closed; extra keys start with `x-`. | CHK-011 |
 | PS-GEN-010 | static | Versions and dates are pattern-constrained strings; `format` is never relied on. | CHK-002 |
-| PS-GEN-011 | static | Paths in data documents are POSIX, relative, without `..`. | CHK-005 |
+| PS-GEN-011 | static | Paths in data documents are POSIX, relative, without `..`. | CHK-005, CHK-050 |
 | PS-GEN-012 | static | ADR front matter is a valid decision record with the proposed or approved fields. | CHK-064 |
 | PS-GEN-013 | trace | Extension keys change no resolution, question, write or outcome. | SCN-039 |
 

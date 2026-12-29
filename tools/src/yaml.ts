@@ -6,6 +6,41 @@ export interface YamlResult {
   violations: Violation[];
 }
 
+/** The text of a file, or what is wrong with it. */
+export function decode(bytes: Uint8Array): string | Violation {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    const message = 'the file is not valid UTF-8';
+    return { assertion: 'encoding', message, line: null, pointer: null };
+  }
+}
+
+/** Reads a file that is YAML from its first line to its last. */
+export function readYamlFile(bytes: Uint8Array): YamlResult {
+  const text = decode(bytes);
+  return typeof text === 'string' ? readYaml(text) : { data: null, violations: [text] };
+}
+
+/**
+ * Reads a file that has to be JSON. JSON is YAML too, and the YAML reader finds what the JSON
+ * parser hides, a key given twice; but it accepts more than JSON.
+ */
+export function readJsonFile(bytes: Uint8Array): YamlResult {
+  const text = decode(bytes);
+  if (typeof text !== 'string') return { data: null, violations: [text] };
+  try {
+    JSON.parse(text);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const [, line] = /\(line (\d+) column \d+\)/.exec(message) ?? [];
+    const at = line === undefined ? null : Number(line);
+    const violation = { assertion: 'json-syntax', message, line: at, pointer: null };
+    return { data: readYaml(text).data, violations: [violation] };
+  }
+  return readYaml(text);
+}
+
 /**
  * Reads the Pat Stack YAML subset (core/README.md). `firstLine` is the file line of the text's
  * first line. `data` is the best available reading even when there are violations, or `null`.

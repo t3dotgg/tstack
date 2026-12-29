@@ -341,7 +341,7 @@ The ten skills forked from upstream tstack are quarantined, untouched, under `re
 | PS-PKG-005 | static | At most one primary contract, with a valid `proposed` template of its type. | CHK-006, CHK-007 |
 | PS-PKG-006 | static | Reference standards are baselines with `profile` = skill id, a declared type and their own version. | CHK-008 |
 | PS-PKG-007 | static | A distributed skill carries the canonical core instruction block of its core version. | CHK-010 |
-| PS-PKG-008 | static | The carried block fixes the core in force; compatibility rule; incompatible manifests block. | CHK-004, CHK-013, SCN-024 |
+| PS-PKG-008 | static | The carried block fixes the core in force; compatibility rule; incompatible manifests block. | CHK-004, CHK-013, CHK-053, SCN-024 |
 | PS-PKG-009 | static | Adapters never change semantics; vendor data only in adapter-owned files or `x-` keys. | CHK-011 |
 | PS-PKG-010 | static | Only conforming skills under `skills/`; `reference/` excluded from conformance and discovery. | CHK-012 |
 | PS-PKG-011 | static | Verification ids unique; at most one of `tool` and `command_topic`, each resolving. | CHK-009, CHK-014 |
