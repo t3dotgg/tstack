@@ -154,7 +154,7 @@ A repository is the content under review. If it could supply the user root, a pr
 
 1. Paths are compared after symlink resolution. A path that does not exist is resolved by resolving its longest existing prefix and appending the remaining components.
 2. A path lies outside the repository root when it is neither the resolved repository root nor a descendant of it.
-3. The user root and the run report path are checked in step 1. For `PATSTACK_RUN_REPORT`, the resolved directory plus the file name is checked.
+3. The user root and the run report path are checked in step 1. `PATSTACK_RUN_REPORT` is resolved with its file name, so a report file that is itself a symbolic link into the repository is caught; when no file exists yet, rule 1 applies.
 4. Each profile directory is checked when step 4 lists it, so a symbolic link inside the user root that points into the repository is caught.
 5. Every symbolic link followed while resolving one of these paths also lies outside the repository root. A link lies where its own directory resolves to, whatever it points at. Otherwise a chain from the user root through a link inside the repository to a directory outside it would pass, although the repository chooses where it ends.
 
