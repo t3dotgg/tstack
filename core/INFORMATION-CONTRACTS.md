@@ -84,14 +84,16 @@ Only ATX headings are recognized (one to six `#` at column 0, then a space). A s
 1. An opening fence is a line at column 0 consisting of three or more backticks followed immediately by the info string; the info string, trimmed of trailing spaces, is exactly `patstack-decision`.
 2. The block closes at the next line at column 0 consisting only of backticks, at least as many as the opening fence, optionally followed by spaces. An unclosed block is a violation.
 3. The content is one YAML-subset mapping validating as a decision record.
-4. A `patstack-decision` info string anywhere else (indented, inside a list item, inside a blockquote line starting with `>`, or opened with tildes) is a violation.
+4. A `patstack-decision` info string anywhere else (indented, inside a list item, inside a blockquote line starting with `>`, or opened with tildes) is a violation, and so is an info string that only resembles it (see below).
 5. Fenced blocks with any other info string are opaque: their lines are not scanned for headings, rule lines or records.
 
-For rules 4 and 5: any other fenced block is one opened at column 0 by three or more backticks or three or more tildes, with any info string other than `patstack-decision` or none, and closed by the next line at column 0 consisting only of the same fence character, at least as many as the opening fence, optionally followed by spaces. Lines inside an opaque block, including a line that would otherwise open a `patstack-decision` block, are content of that block and are not scanned at all. This is what lets a document show an example record inside an outer fence without creating one. An opaque block left unclosed at the end of the file is a violation, as an unclosed decision block is (rule 2), so that an unclosed fence can never hide the rest of a document.
+For rules 4 and 5: any other fenced block is one opened at column 0 by three or more backticks or three or more tildes, with any info string other than `patstack-decision` or none, and closed by the next line at column 0 consisting only of the same fence character, at least as many as the opening fence, optionally followed by spaces. A line whose opening backticks are closed on the same line, by a run of exactly as many backticks, holds inline code: `` ```x``` is code `` opens nothing and is ordinary text. Lines inside an opaque block are content of that block and are not scanned, except for a fence inside a fence, as the next paragraph defines. This is what lets a document show an example record inside a longer outer fence without creating one. An opaque block left unclosed at the end of the file is a violation, as an unclosed decision block is (rule 2), so that an unclosed fence can never hide the rest of a document.
+
+A fence inside a fence is a violation: inside any fenced block, decision or opaque, a line that has, after any prefix, at least as many of the block's fence character as its opening fence, and that neither closes the block nor holds inline code as above. Such a line nearly always means that the block was never closed, or that its closing fence is indented, and it would otherwise hide everything up to the next closing fence. An example that shows a fence uses a longer outer fence, or the other fence character. A *prefix*, here and below, is any run of white space, `>`, list markers and checkboxes at the start of a line, with or without spaces between them.
 
 Lines inside a `patstack-decision` block are the record's content only: they are not scanned for headings or rule lines, so a YAML list item such as `- REV-001` at column 0 inside a record under `## Rules` is part of the record, not a rule line.
 
-A line at column 0 made of three or more backticks whose info string, trimmed of leading and trailing spaces, is `patstack-decision`, but that fails rule 1 (for example a space between the backticks and the info string), is a violation under rule 4, never an opaque block: a record can be rejected, but never silently skipped.
+An info string resembles `patstack-decision` when, in any letter case and leaving out text in single or double quotes, one of its words starts with `patstack`, or ends with `decision` and contains no `=` or `/`. Outside fenced blocks, a line is a violation under rule 4 when it has, after any prefix, three or more backticks or tildes that open no inline code, its info string resembles `patstack-decision`, and it fails rule 1. Examples are a space between the backticks and the info string, `Patstack-Decision`, `pat-stack-decision` and `patstack-decision yaml`. Info strings such as `yaml title="patstack-decision example"` and `ts src/decision.ts` do not resemble it. At column 0 such a line still opens a block, whose content is not scanned, so that one mistake is reported once. A record can be rejected, but never silently skipped.
 
 ### 2.4 Rule lines and guidance (inside `## Rules`)
 
@@ -104,10 +106,10 @@ A list item in `## Rules` is either a **rule line**, when it starts with a label
 
 The first item is a rule; the second is guidance. Lines inside fenced blocks are never list items (section 2.3).
 
-1. **List marker lines.** A list marker line is a line that, after optional indentation, starts with `-`, `*`, `+`, or one to nine digits followed by `.` or `)`, then at least one space or tab, then text. All list markers are equivalent.
-2. **Where an item starts.** A list marker line starts a new item when it is not indented, when its text attempts a label (rule 5), or when no item is open. Any other list marker line is part of the open item: a plain nested list belongs to the item above it.
+1. **List marker lines.** A list marker is `-`, `*`, `+`, or one to nine digits followed by `.` or `)`; all are equivalent. A list marker line is a line that, after optional indentation, starts with one or more list markers, each followed by at least one space or tab or by the end of the line. Its text is what follows its last marker, and can be empty: the text of the item then starts on the next line that is not blank, without the list markers of that line.
+2. **Where an item starts.** A list marker line starts a new item when it is not indented, when no item is open, or when its text attempts a label (rule 5) and the open item already has text. Any other list marker line is part of the open item: a plain nested list belongs to the item above it.
 3. **Where an item ends.** An open item takes in every following line until a new item, a heading, a line at column 0 that opens a fenced block, the end of the section, or, after one or more blank lines, a line that is not indented. A rule can therefore wrap over several lines.
-4. **Text.** The text of an item is its lines without the first list marker, each trimmed, blank lines dropped, joined by single spaces. Wrapping a rule differently does not change it.
+4. **Text.** The text of an item is its lines, without the list markers that start the first one, each trimmed, blank lines dropped, joined by single spaces. Wrapping a rule differently does not change it.
 5. **Attempted labels.** After an optional task-list checkbox and any leading `*`, `_` or backticks, an item attempts a label when its text starts with `[`, unless that bracket opens a Markdown link (`[text](` or `[text][`) or a checkbox (`[ ]`, `[x]`, `[X]`); or when it starts with a keyword in capitals followed by a colon, with or without one word before the keyword. As a regular expression:
 
    ```
@@ -123,6 +125,16 @@ The first item is a rule; the second is guidance. Lines inside fenced blocks are
    So `- [REV-002] MUTS: ...`, `- MUST: ...` and `- **[REV-002]** MUST: ...` make the document invalid. A mistake in a label is reported, never read as guidance.
 7. **Force.** `MUST`, `MUST NOT` give `must`; `SHOULD`, `SHOULD NOT` give `should`; `MAY` gives `may`; `WITHDRAWN` gives no force and the rule is never effective. Item ids with prefix `PS` are forbidden. A keyword anywhere other than in a label gives no force: `- Tests MUST be fast.` is guidance.
 8. **Other text.** Paragraphs that are not part of a list item are allowed inside `## Rules` and are explanatory.
+9. **Stray labels.** A label states a rule only where the text of a list item starts. Anywhere else inside `## Rules`, a label is a violation, because its rule would be lost: in a paragraph, a quote, a table, a heading (the heading that ends the section included), a wrapped line, or after other text. So the text of every heading, item and paragraph contains no match for this pattern, apart from the label with which an item's text starts (rule 5), to which rule 6 applies. The text of a paragraph is formed like that of an item (rule 4); a blank line ends it.
+
+   ```
+   \[[^\][]*\][*_`]*(?:\s+[*_`]*)?(?:MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN)[*_`]*:
+   ```
+
+   Text that only cites an item, such as `[REV-002] and its exceptions`, does not match. A label inside inline code does: an example of a label belongs in a fenced block.
+10. **Lone markers.** A list marker alone on its line can be a wrapped line that holds only `80.`, which would cut the rule above it short. An item whose first line has no text is therefore a violation when the item has no text at all, or when that line directly follows a line of the item above and the item's text attempts no label. The exception is a break: three or more `-`, or three or more `*`, with only spaces or tabs between and around them, as in `- - -`.
+
+White space, in "trimmed", "blank" and "prefix" as in the patterns, is what `\s` matches in ECMAScript regular expressions, so it includes a no-break space. An indented line starts with a space or a tab.
 
 *Informative.* Where a requirement selects a value (a database, a command, a threshold), a baseline or information contract expresses it best as a `choice` or `command` record rather than as a rule, because conflicts between records are detected mechanically by topic and value, while conflicts between rules are a judgment (PS-AUT-004).
 
