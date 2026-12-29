@@ -349,9 +349,36 @@ describe('rule lines', () => {
     expect(result.rules.map((rule) => rule.id)).not.toContain('REV-002');
   });
 
-  it('leaves a label outside "## Rules" alone', () => {
-    const result = doc('## Rules\n- a\n## Decisions\n### [REV-002] MUST: b\n[REV-002] MUST: b');
-    expect(result.labelViolations).toEqual([]);
+  it.each([
+    ['in another section', '## Rules\n\n## Decisions\n- [REV-002] MUST: b', 4],
+    ['before the first heading', '- [REV-002] MUST: b\n\n## Rules', 1],
+    ['under a heading that only resembles it', '## Rules (current)\n- [REV-002] MUST: b', 2],
+    ['at another heading level', '# Rules\n- [REV-002] MUST: b', 2],
+    ['with a malformed id', '## Notes\n- [REV-2] MUST: b', 2],
+    ['with emphasis', '## Notes\n- **[REV-002]** MUST: b', 2],
+    ['in a paragraph', '## Notes\nText.\n\n[REV-002] SHOULD: b', 4],
+    ['wrapped after its id', '## Notes\n- [REV-002]\n  MUST: b', 2],
+    ['on the line below its marker', '## Notes\n-\n  [REV-002] MUST: b', 2],
+    ['in a heading', '## Notes\n### [REV-002] MUST: b', 2],
+    ['in the heading of its section', '## [REV-002] MUST: b', 1],
+  ])('rejects a rule label outside "## Rules", %s', (_, body, line) => {
+    const result = doc(body);
+    expect(found(result.labelViolations)).toEqual([['rule-label', 3 + line]]);
+    expect(result.labelViolations[0]?.message).toContain('outside "## Rules"');
+    expect(result.rules).toEqual([]);
+  });
+
+  it.each([
+    ['a citation', 'Rule [REV-002] MUST hold, see [REV-001] and its exceptions.'],
+    ['a keyword without an id', '- MUST: x\n- [REV-002] MUTS: x'],
+    ['an example in a fenced block', '```\n- [REV-002] MUST: b\n```'],
+    ['a number alone on a line', '- Ends at\n  80.\n-\n- Next'],
+  ])('accepts outside "## Rules" %s', (_, body) => {
+    expect(doc(`## Notes\n${body}`)).toMatchObject({
+      rules: [],
+      labelViolations: [],
+      grammarViolations: [],
+    });
   });
 
   it.each([
@@ -421,14 +448,8 @@ describe('rule lines', () => {
     expect(found(result.labelViolations)).toEqual([['rule-label', 7]]);
   });
 
-  it('ignores rule lines outside "## Rules"', () => {
-    const result = doc('## Decisions\n- [REV-001] MUST: a\n- MUST: x\n# Rules\n- MUST: x\n');
-    expect(result).toMatchObject({ rules: [], labelViolations: [] });
-  });
-
   it('reads a second "## Rules" section', () => {
-    const body =
-      '- [REV-001] MUST: a\n## Other\n- [REV-002] MUST: b\n## Rules\n- [REV-003] MUST: c';
+    const body = '- [REV-001] MUST: a\n## Other\n- b\n## Rules\n- [REV-003] MUST: c';
     expect(ids(body)).toEqual(['REV-001', 'REV-003']);
   });
 

@@ -53,7 +53,7 @@ interface Fence {
   line: number;
   content: string[] | null; // collected for a decision record only
 }
-/** A list item or a paragraph of `## Rules`. */
+/** A list item or a paragraph. */
 interface Block {
   isItem: boolean;
   lines: string[]; // trimmed, without the list markers that start the first one
@@ -136,8 +136,9 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
   const rejectStrayLabel = (text: string, number: number): void => {
     const label = LABEL.exec(text)?.[0];
     if (label === undefined) return;
+    const problem = inRules ? 'that does not start a list item' : 'outside "## Rules"';
     result.labelViolations.push(
-      violation('rule-label', `a rule label that does not start a list item: ${label}`, number),
+      violation('rule-label', `a rule label ${problem}: ${label}`, number),
     );
   };
 
@@ -164,12 +165,12 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
   const endBlock = (): void => {
     if (block === null) return;
     const text = block.lines.filter((line) => line !== '').join(' ');
-    if (block.isItem) endItem(block, text);
+    if (block.isItem && inRules) endItem(block, text);
     else rejectStrayLabel(text, block.line);
     block = null;
   };
 
-  const readRulesLine = (line: string, number: number): void => {
+  const readTextLine = (line: string, number: number): void => {
     if (line.trim() === '') {
       if (block?.isItem) block.afterBlank = true;
       else endBlock();
@@ -232,7 +233,7 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
       const level = hashes.length;
       const text = rest.replace(/ +$/, '');
       endBlock();
-      if (inRules) rejectStrayLabel(rest, number);
+      rejectStrayLabel(rest, number);
       result.headings.push({ level, text, line: number });
       if (level <= 2) inRules = level === 2 && text === 'Rules';
       continue;
@@ -256,7 +257,7 @@ function scanBody(result: ParsedDocument, lines: string[], firstLine: number): v
       continue;
     }
 
-    if (inRules) readRulesLine(line, number);
+    readTextLine(line, number);
   }
 
   endBlock();

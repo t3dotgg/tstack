@@ -936,6 +936,20 @@
     "description": "A wrapped line that holds only a number and a period is a list marker, which cuts the rule above it short."
   },
   {
+    "path": "invalid/contract/032-rule-outside-rules.md",
+    "schema": "contract",
+    "context": null,
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-023"
+    ],
+    "requirements": [
+      "PS-CNT-004"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A complete rule under a heading other than ## Rules, where no agent would read it."
+  },
+  {
     "path": "valid/baseline/001-organization-review.md",
     "schema": "baseline",
     "context": null,
@@ -1565,6 +1579,19 @@
     "description": "A Markdown file directly in profiles/organization/ blocks the run in discover; the file is named in the findings and absent from sources."
   },
   {
+    "path": "valid/run-report/014-topic-resolved-in-parts.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [],
+    "requirements": [
+      "PS-INT-001",
+      "PS-KNR-006"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "A repository record settles a topic for legacy/ only; the operator is asked about the rest, and both resolutions are reported."
+  },
+  {
     "path": "invalid/run-report/001-succeeded-with-failed-check.json",
     "schema": "run-report",
     "context": "code-review-manifest",
@@ -1806,5 +1833,19 @@
     ],
     "evaluation_date": "2026-12-03",
     "description": "A topic is resolved from an item of a source the report itself marks invalid."
+  },
+  {
+    "path": "invalid/run-report/016-topic-resolved-twice.json",
+    "schema": "run-report",
+    "context": "code-review-manifest",
+    "schema_valid": true,
+    "failed_checks": [
+      "CHK-050"
+    ],
+    "requirements": [
+      "PS-KNR-006"
+    ],
+    "evaluation_date": "2026-12-03",
+    "description": "Two resolutions of one topic, neither of which names the paths it is limited to."
   }
 ]

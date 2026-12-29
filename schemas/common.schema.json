@@ -230,6 +230,14 @@
       "type": "string",
       "pattern": "^(repo|user|(org|team|skill)/[a-z][a-z0-9]*(-[a-z0-9]+)*):[A-Za-z0-9._][A-Za-z0-9._/-]*$"
     },
+    "glob": {
+      "description": "A repository-relative POSIX path glob: never absolute and free of .. segments.",
+      "$comment": "Owner: core/KNOWLEDGE-RESOLUTION.md section 9.1 (PS-KNR-018); form in PS-GEN-011. Matching it against the subject of an action is a judgment.",
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^/]",
+      "not": { "pattern": "(^|/)\\.\\.(/|$)" }
+    },
     "item-ref": {
       "description": "Pointer to one item: <path-token>#<item-id>, for example org/acme-eng:REVIEW.md#SEC-004.",
       "$comment": "Owner: core/KNOWLEDGE-RESOLUTION.md (references); used by PS-AUT-004, PS-KNR-006.",

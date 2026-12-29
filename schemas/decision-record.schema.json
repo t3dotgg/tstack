@@ -101,7 +101,7 @@
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
-      "items": { "$ref": "#/$defs/glob" }
+      "items": { "$ref": "urn:patstack:schema:common:0.1#/$defs/glob" }
     },
     "derived_from": {
       "$comment": "The baseline record this record adopted and that baseline's version; input of derived-item-changed drift; resolution is CHK-030. PS-BST-004, PS-DRF-002.",
@@ -231,14 +231,5 @@
       "then": { "required": ["superseded_by"] },
       "else": { "not": { "required": ["superseded_by"] } }
     }
-  ],
-  "$defs": {
-    "glob": {
-      "$comment": "A repository-relative POSIX path glob: never absolute and free of .. segments (PS-GEN-011). Matching against the subject of an action is a judgment (PS-KNR-018).",
-      "type": "string",
-      "minLength": 1,
-      "pattern": "^[^/]",
-      "not": { "pattern": "(^|/)\\.\\.(/|$)" }
-    }
-  }
+  ]
 }

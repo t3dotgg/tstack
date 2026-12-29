@@ -378,6 +378,13 @@
         },
         "value": {
           "$comment": "The resolved value, when the topic has one. PS-DEC-011."
+        },
+        "applies_to": {
+          "$comment": "The paths this resolution is limited to; absent means every path that no other entry of the topic names (invariants I3 and I11). PS-KNR-006, PS-KNR-018.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "urn:patstack:schema:common:0.1#/$defs/glob" }
         }
       }
     },

@@ -125,7 +125,7 @@ The first item is a rule; the second is guidance. Lines inside fenced blocks are
    So `- [REV-002] MUTS: ...`, `- MUST: ...` and `- **[REV-002]** MUST: ...` make the document invalid. A mistake in a label is reported, never read as guidance.
 7. **Force.** `MUST`, `MUST NOT` give `must`; `SHOULD`, `SHOULD NOT` give `should`; `MAY` gives `may`; `WITHDRAWN` gives no force and the rule is never effective. Item ids with prefix `PS` are forbidden. A keyword anywhere other than in a label gives no force: `- Tests MUST be fast.` is guidance.
 8. **Other text.** Paragraphs that are not part of a list item are allowed inside `## Rules` and are explanatory.
-9. **Stray labels.** A label states a rule only where the text of a list item starts. Anywhere else inside `## Rules`, a label is a violation, because its rule would be lost: in a paragraph, a quote, a table, a heading (the heading that ends the section included), a wrapped line, or after other text. So the text of every heading, item and paragraph contains no match for this pattern, apart from the label with which an item's text starts (rule 5), to which rule 6 applies. The text of a paragraph is formed like that of an item (rule 4); a blank line ends it.
+9. **Stray labels.** A label states a rule only where the text of a list item in `## Rules` starts. Anywhere else in the body, a label is a violation, because its rule would be lost: under any other heading or before the first one, and inside `## Rules` in a paragraph, a quote, a table, a heading, a wrapped line, or after other text. So the text of every heading, item and paragraph of the body contains no match for this pattern, apart from the label with which the text of an item in `## Rules` starts (rule 5), to which rule 6 applies. Items and paragraphs outside `## Rules` are delimited as inside it (rules 1 to 4). The text of a paragraph is formed like that of an item (rule 4); a blank line ends it.
 
    ```
    \[[^\][]*\][*_`]*(?:\s+[*_`]*)?(?:MUST NOT|MUST|SHOULD NOT|SHOULD|MAY|WITHDRAWN)[*_`]*:
@@ -230,7 +230,7 @@ Every information contract has three level-two sections. Each of these heading l
 Other sections can be added freely:
 
 - `## Exceptions` is the conventional home of `exception` records (section 7).
-- A template can define type-specific headings, such as `## Boundaries` in an `ARCHITECTURE.md` template or `## Review scope` in a `REVIEW.md` template (section 11). Their text is explanatory unless it contains decision records.
+- A template can define type-specific headings, such as `## Boundaries` in an `ARCHITECTURE.md` template or `## Review scope` in a `REVIEW.md` template (section 11). Their text is explanatory, apart from decision records, and holds no rules (PS-CNT-004).
 
 The order of sections is free; the order in which they are listed above is the conventional one. When a heading appears more than once, every section with that heading is read as part of it: rule lines in a second `## Rules` section are rules like those in the first.
 
@@ -260,7 +260,7 @@ A label is needed only for a rule that has to be enforced, waived, cited or trac
 
 **PS-CNT-004** [static] Every list item inside `## Rules` MUST be either a rule line matching the grammar of section 2.4 or guidance that attempts no label; rules MUST NOT exist anywhere else in a document.
 
-A list item that looks like a rule line outside `## Rules` is explanatory text, not a rule.
+A rule label outside `## Rules` makes the document invalid (section 2.4, rule 9). It is never read as explanatory text, because its author would believe in a rule that no agent applies. An example of a rule line belongs in a fenced block.
 
 ### 6.2 Guidance
 
@@ -456,7 +456,7 @@ The severity mapping is skill procedure in `SKILL.md`; a project changes accepta
 | PS-CNT-001 | static | An information contract is UTF-8 Markdown without BOM with valid contract front matter. | CHK-019, CHK-020 |
 | PS-CNT-002 | static | Filename is the upper-cased contract type plus `.md`, directly at the scope root. | CHK-021 |
 | PS-CNT-003 | static | `## Applicability`, `## Rules` and `## Decisions` are present. | CHK-007, CHK-022 |
-| PS-CNT-004 | static | Every list item in `## Rules` is a well-formed rule line or guidance; rules exist nowhere else. | CHK-023 |
+| PS-CNT-004 | static | Every list item in `## Rules` is a well-formed rule line or guidance; rule labels exist nowhere else. | CHK-023 |
 | PS-CNT-005 | static | Item ids unique, allocated upward, never deleted after approval; withdrawal and supersession instead. | CHK-024, CHK-029 |
 | PS-CNT-006 | static | Records are top-level `patstack-decision` blocks, one per block. | CHK-025 |
 | PS-CNT-007 | static | No authority, scope, trust or force field in contract or baseline front matter. | CHK-020, SCN-012 |
