@@ -30,7 +30,7 @@ Some skills call others. Install the ones they need too:
 ## Install
 
 ```bash
-git clone https://github.com/voltcrash/vstack.git
+git clone https://github.com/voltcrash/skills.git
 cp -R vstack/skills/* ~/.claude/skills/   # Claude Code
 cp -R vstack/skills/* ~/.codex/skills/    # Codex
 cp -R vstack/skills/* ~/.gemini/config/skills/  # Antigravity
