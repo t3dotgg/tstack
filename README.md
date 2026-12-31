@@ -33,7 +33,7 @@ Some skills call others. Install the ones they need too:
 git clone https://github.com/voltcrash/skills.git
 for s in skills/*/; do cp -R "${s%/}" ~/.claude/skills/; done  # Claude Code
 for s in skills/*/; do cp -R "${s%/}" ~/.codex/skills/; done  # Codex
-cp -R vstack/skills/* ~/.gemini/config/skills/  # Antigravity
+for s in skills/*/; do cp -R "${s%/}" ~/.gemini/config/skills/; done  # Antigravity
 ```
 
 ## Requirements
