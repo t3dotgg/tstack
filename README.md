@@ -31,7 +31,7 @@ Some skills call others. Install the ones they need too:
 
 ```bash
 git clone https://github.com/voltcrash/skills.git
-cp -R vstack/skills/* ~/.claude/skills/   # Claude Code
+for s in skills/*/; do cp -R "${s%/}" ~/.claude/skills/; done  # Claude Code
 cp -R vstack/skills/* ~/.codex/skills/    # Codex
 cp -R vstack/skills/* ~/.gemini/config/skills/  # Antigravity
 ```
